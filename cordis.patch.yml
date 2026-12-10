@@ -22,6 +22,11 @@
         printTimeoutMs: 3600000
         maxOutputBytes: 16777216
         graceMs: 5000
+        # Transport mode: 'headless' (one-shot `agy -p` with collected stdout)
+        # or 'acp' (persistent `agy acp --stdio` with bidirectional JSON-RPC).
+        # ACP enables streaming updates, multi-turn sessions, and native
+        # permission prompts. Defaults to 'headless'.
+        transport: headless
         # Pre-delegation quota gate: before each delegation, probe `agy usage`
         # and, when any quota bucket's usage is at or above the threshold
         # percent, ask the user for one-shot permission (Allow/Reject card)

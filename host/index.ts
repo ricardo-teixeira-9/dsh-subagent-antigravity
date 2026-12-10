@@ -16,6 +16,8 @@ import z from '@deepseek-ai/schemastery'
 import { RemoteError, Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { AntigravityProvider, type ProviderConfig } from './provider.ts'
+import { AcpAntigravityProvider, type AcpProviderConfig } from './acp-provider.ts'
+import { AcpClient } from './acp-client.ts'
 import { ModelCatalog } from './models.ts'
 import { QuotaGate, type QuotaGateConfig, type QuotaStatus } from './quota.ts'
 import { useCaseDomain } from './domain.ts'
@@ -68,6 +70,8 @@ export interface Config {
   readonly printTimeoutMs: number
   readonly maxOutputBytes: number
   readonly graceMs: number
+  /** Transport mode: 'headless' (one-shot agy -p) or 'acp' (persistent agy acp --stdio). */
+  readonly transport: Volatile<string>
   /** Live-editable from the Plugins page; the runtime reads them through `.get()`. */
   readonly quotaCheckEnabled: Volatile<boolean>
   readonly quotaUsageThresholdPercent: Volatile<number>
@@ -115,6 +119,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
   static Config: z<{
     providerName?: string; command?: string; mode?: string; model?: string; effort?: string
     extraArgs?: string[]; printTimeoutMs?: number; maxOutputBytes?: number; graceMs?: number
+    transport?: 'headless' | 'acp'
     quotaCheckEnabled?: boolean; quotaUsageThresholdPercent?: number; quotaCacheTtlMs?: number
   }, Config> = z.object({
     providerName: z.string().default('antigravity'),
@@ -126,6 +131,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
     printTimeoutMs: z.number().default(3_600_000),
     maxOutputBytes: z.number().default(16 * 1024 * 1024),
     graceMs: z.number().default(5_000),
+    transport: z.string().default('headless').volatile(),
     // Pre-delegation quota gate: before each delegation, probe `agy usage`
     // and ask the user for one-shot permission (through ctx.approval) when
     // any quota bucket's usage is at or above the threshold percent.
@@ -216,14 +222,60 @@ export class AntigravityUseCasesService extends TypertRemoteService {
         // Guard against the fiber being disposed before the domain resolves:
         // registering the provider after disposal would leak it.
         if (disposed) return
-        this.providerDisposal = ctx.subagents.registerProvider(new AntigravityProvider(
-          {
-            subprocess: ctx.subprocess,
-            useCases: () => [...domain.table('use_cases').entries()].map(([, value]) => value),
-            quotaGate: this.quotaGate,
-          },
-          this.providerConfig,
-        ))
+
+        const useCases = () => [...domain.table('use_cases').entries()].map(([, value]) => value)
+        const transport = config.transport.get()
+
+        if (transport === 'acp') {
+          // ACP transport: persistent bidirectional JSON-RPC via `agy acp --stdio`
+          const acpConfig: AcpProviderConfig = {
+            providerName: config.providerName,
+            command: config.command,
+            mode: config.mode,
+            model: config.model,
+            effort: config.effort,
+            extraArgs: config.extraArgs,
+            printTimeoutMs: config.printTimeoutMs,
+            maxOutputBytes: config.maxOutputBytes,
+            graceMs: config.graceMs,
+          }
+          this.providerDisposal = ctx.subagents.registerProvider(new AcpAntigravityProvider(
+            {
+              resolveExecutable: (command, env, signal) => ctx.subprocess.resolveExecutable(command, env, signal),
+              useCases,
+              quotaGate: this.quotaGate,
+              spawnAcpProcess: (opts) => {
+                const { spawn } = require('node:child_process') as typeof import('node:child_process')
+                const child = spawn(opts.executable, opts.args, {
+                  cwd: opts.cwd,
+                  stdio: ['pipe', 'pipe', 'pipe'],
+                  env: { ...process.env, ...opts.env },
+                  signal: opts.signal,
+                })
+                const client = new AcpClient({
+                  stdin: child.stdin!,
+                  stdout: child.stdout!,
+                  stderr: child.stderr!,
+                  requestTimeoutMs: acpConfig.printTimeoutMs || 30_000,
+                  graceMs: acpConfig.graceMs,
+                })
+                child.on('exit', () => { /* client handles cleanup */ })
+                return { process: child, client }
+              },
+            },
+            acpConfig,
+          ))
+        } else {
+          // Headless transport (default): one-shot `agy -p` with collected stdout
+          this.providerDisposal = ctx.subagents.registerProvider(new AntigravityProvider(
+            {
+              subprocess: ctx.subprocess,
+              useCases,
+              quotaGate: this.quotaGate,
+            },
+            this.providerConfig,
+          ))
+        }
       }).catch(() => { /* domain open failure surfaces via Service.init */ })
       return () => { disposed = true; this.providerDisposal?.() }
     }, 'antigravity-use-cases: provider registration')
