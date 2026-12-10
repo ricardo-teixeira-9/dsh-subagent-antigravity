@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Antigravity subagent",
+    "description": "Delegates tasks to Google Antigravity through the official agy CLI in headless mode and publishes the result as the subagent_agy delegation tool. Antigravity produces the artifact; this harness integrates and verifies it.",
+    "detail": "docs/DETAIL.md"
+  }
+}

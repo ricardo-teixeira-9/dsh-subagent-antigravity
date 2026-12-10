@@ -1,0 +1,74 @@
+{
+  "name": "dsh-subagent-antigravity",
+  "version": "0.3.0",
+  "description": "Delegate tasks to Google Antigravity through the official agy CLI in headless mode, with per-use-case model/effort/mode/sandbox routing managed from a sidebar panel.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ricardo-teixeira/dsh-subagent-antigravity"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "plugin",
+    "subagent",
+    "antigravity",
+    "agy",
+    "gemini"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": "./dist/host.js",
+    "./client": "./dist/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.1.0 <5",
+    "@deepseek-ai/dsh-subagent": ">=0.2.2-rc.5 <0.3",
+    "@deepseek-ai/dsh-subprocess": ">=0.2.2-rc.5 <0.3",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.5 <0.3",
+    "@deepseek-ai/dsh-storage-domain": ">=0.2.2-rc.5 <0.3",
+    "@deepseek-ai/schemastery": "^3.18.4",
+    "zod": "4.6.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^18.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.6.0",
+    "zod": "4.6.6"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit"
+  }
+}

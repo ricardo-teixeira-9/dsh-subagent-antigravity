@@ -1,0 +1,33 @@
+# Antigravity subagent bundle: use-case service + delegation tool rows.
+#
+# The service row registers the `antigravity` provider on ctx.subagents (with
+# per-use-case model/effort routing) and exposes the use-case catalog over
+# Typert Remote; the tool row exposes the provider to the model as
+# `subagent_agy`. Both are host-level so every preset and session can reach
+# them without editing preset layers.
+#
+# Peer-dependency names are ranged against the running DSH 0.2.x so the
+# profile's package manager resolves them to the DSH installation copies
+# (already present as symlinks in the profile's node_modules).
+- insert:
+    - id: subagent-antigravity
+      name: 'dsh-subagent-antigravity'
+      config:
+        providerName: antigravity
+        command: agy
+        mode: accept-edits
+        # model: leave unset to use Antigravity's account default
+        # effort: none|low|medium|high|xhigh|max
+        # extraArgs: []
+        printTimeoutMs: 3600000
+        maxOutputBytes: 16777216
+        graceMs: 5000
+
+    - id: tool-subagent-antigravity
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: antigravity
+        toolName: subagent_agy
+        modelSelection: false
+        modelDiscovery: false
+        maxDepth: provider-managed
