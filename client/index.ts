@@ -315,20 +315,34 @@ function PanelIcon() {
     style: { display: 'block', pointerEvents: 'none' },
   },
   React.createElement('defs', null,
-    React.createElement('radialGradient', {
-      id: 'antigravity-gemini-logo-ui', cx: -80.789, cy: 2.985, r: 32,
-      gradientTransform: 'matrix(16.1326 5.4553 -43.7005 129.2322 1484.616 263.125)',
-      gradientUnits: 'userSpaceOnUse',
+    React.createElement('linearGradient', {
+      id: 'ag-grad-ui', x1: '0%', y1: '100%', x2: '100%', y2: '0%',
     },
-      React.createElement('stop', { offset: '.067', stopColor: '#9168c0' }),
-      React.createElement('stop', { offset: '.343', stopColor: '#5684d1' }),
-      React.createElement('stop', { offset: '.672', stopColor: '#1ba1e3' }),
+      React.createElement('stop', { offset: '0%', stopColor: '#4f46e5' }),
+      React.createElement('stop', { offset: '50%', stopColor: '#7c3aed' }),
+      React.createElement('stop', { offset: '100%', stopColor: '#a855f7' }),
+    ),
+    React.createElement('linearGradient', {
+      id: 'ag-trail-ui', x1: '0%', y1: '100%', x2: '100%', y2: '0%',
+    },
+      React.createElement('stop', { offset: '0%', stopColor: '#4f46e5', stopOpacity: '0.3' }),
+      React.createElement('stop', { offset: '100%', stopColor: '#a855f7', stopOpacity: '0.8' }),
     ),
   ),
   React.createElement('path', {
-    d: 'M512 256.5c-137.5 8.4-247.1 118-255.5 255.5h-1C247.1 374.5 137.5 264.9 0 256.5v-1c137.5-8.4 247.1-118 255.5-255.5h1c8.4 137.5 118 247.1 255.5 255.5z',
-    fill: 'url(#antigravity-gemini-logo-ui)',
+    d: 'M96 416 Q128 256 256 192 Q384 128 416 96',
+    fill: 'none', stroke: 'url(#ag-trail-ui)', strokeWidth: 24, strokeLinecap: 'round', opacity: 0.6,
   }),
+  React.createElement('path', {
+    d: 'M256 64 L320 192 L288 192 L288 320 L224 320 L224 192 L192 192 Z',
+    fill: 'url(#ag-grad-ui)',
+  }),
+  React.createElement('path', {
+    d: 'M224 320 Q208 384 192 416 Q224 384 256 400 Q288 384 320 416 Q304 384 288 320 Z',
+    fill: 'url(#ag-grad-ui)', opacity: 0.7,
+  }),
+  React.createElement('circle', { cx: 256, cy: 64, r: 16, fill: '#a855f7', opacity: 0.9 }),
+  React.createElement('circle', { cx: 256, cy: 64, r: 8, fill: '#e0e7ff' }),
   )
 }
 

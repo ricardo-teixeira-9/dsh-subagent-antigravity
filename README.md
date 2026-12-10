@@ -106,5 +106,3 @@ The host bundle MUST stay ESM: DSH core concurrently `import()`s the ESM DSH pac
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-The sidebar icon embeds Google's Gemini sparkle mark, which is a third-party trademark; it is included for identification purposes only and is not granted any rights under this license.
