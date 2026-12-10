@@ -88,24 +88,26 @@ export type AcpPermissionHandler = (request: AcpPermissionRequest) => Promise<{ 
 // ─── Error types ─────────────────────────────────────────────────────────────
 
 export class AcpError extends Error {
-  constructor(
-    message: string,
-    public readonly code: number,
-    public readonly data?: unknown,
-  ) {
-    super(message);
-    this.name = 'AcpError';
+  public readonly code: number
+  public readonly data?: unknown
+
+  constructor(message: string, code: number, data?: unknown) {
+    super(message)
+    this.name = 'AcpError'
+    this.code = code
+    this.data = data
   }
 }
 
 export class AcpProcessError extends Error {
-  constructor(
-    message: string,
-    public readonly exitCode: number | null,
-    public readonly signal: string | null,
-  ) {
-    super(message);
-    this.name = 'AcpProcessError';
+  public readonly exitCode: number | null
+  public readonly signal: string | null
+
+  constructor(message: string, exitCode: number | null, signal: string | null) {
+    super(message)
+    this.name = 'AcpProcessError'
+    this.exitCode = exitCode
+    this.signal = signal
   }
 }
 
