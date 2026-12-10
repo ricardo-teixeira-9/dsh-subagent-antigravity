@@ -344,6 +344,7 @@ function UseCasePanel(props: Record<string, unknown>) {
   }
   const [state, setState] = React.useState<{ status: 'loading' | 'ready' | 'error'; items: UseCase[]; families: AgyModelFamily[]; error?: string }>({ status: 'loading', items: [], families: [] })
   const [editing, setEditing] = React.useState<UseCase | 'new' | null>(null)
+  const [deleteError, setDeleteError] = React.useState<string | null>(null)
 
   const refresh = React.useCallback(async () => {
     const [listResult, modelsResult] = await Promise.all([api.list(), api.models()])
@@ -364,8 +365,9 @@ function UseCasePanel(props: Record<string, unknown>) {
     return result
   }
   const onDelete = async (id: string) => {
+    setDeleteError(null)
     const result = await api.delete(id)
-    if (result.ok) await refresh()
+    if (result.ok) { await refresh() } else { setDeleteError(result.error) }
     return result
   }
 
@@ -375,6 +377,8 @@ function UseCasePanel(props: Record<string, unknown>) {
       h('p', { style: subtitleStyle }, t('subtitle')),
       h('button', { type: 'button', style: buttonStyle, onClick: () => setEditing('new') }, t('add')),
     ),
+    state.status === 'ready' && state.error !== undefined ? h('p', { style: warningStyle }, t('modelsError'), ': ', state.error) : null,
+    deleteError !== null ? h('p', { style: errorStyle }, t('deleteError'), ': ', deleteError) : null,
     state.status === 'loading' ? h('p', { style: mutedStyle }, t('loading'))
       : state.status === 'error' ? h('p', { style: errorStyle }, state.error ?? t('loadError'))
         : state.items.length === 0 ? h('p', { style: mutedStyle }, t('empty'))
@@ -502,6 +506,7 @@ const itemActionsStyle: CSSProperties = { display: 'flex', gap: 6, flexShrink: 0
 const metaStyle: CSSProperties = { fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }
 const mutedStyle: CSSProperties = { color: 'var(--dsw-alias-label-secondary)', fontSize: 13 }
 const errorStyle: CSSProperties = { color: 'var(--dsw-alias-state-error-primary)', fontSize: 13 }
+const warningStyle: CSSProperties = { color: 'var(--dsw-alias-state-warning-primary, #b45309)', fontSize: 13, padding: '6px 10px', borderRadius: 6, background: 'var(--dsw-alias-bg-secondary, rgba(180,83,9,0.08))' }
 const buttonStyle: CSSProperties = { padding: '5px 12px', fontSize: 13, borderRadius: 6, border: '0.5px solid var(--dsw-alias-border-l3)', background: 'var(--dsw-alias-bg-base)', color: 'var(--dsw-alias-label-primary)', cursor: 'pointer' }
 const dangerButtonStyle: CSSProperties = { ...buttonStyle, color: 'var(--dsw-alias-state-error-primary)' }
 const formStyle: CSSProperties = { display: 'flex', flexDirection: 'column', gap: 12, padding: 16, border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: 8 }

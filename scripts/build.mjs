@@ -91,7 +91,10 @@ function linkExternals() {
     const linkPath = join(localModules, name)
     mkdirSync(dirname(linkPath), { recursive: true })
     try {
-      if (lstatSync(linkPath).isSymbolicLink()) rmSync(linkPath)
+      const st = lstatSync(linkPath)
+      if (st.isSymbolicLink()) rmSync(linkPath)
+      else if (st.isDirectory()) rmSync(linkPath, { recursive: true })
+      else rmSync(linkPath)
     } catch { /* does not exist yet */ }
     symlinkSync(target, linkPath, 'dir')
   }
