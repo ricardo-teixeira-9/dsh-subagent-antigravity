@@ -146,6 +146,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
   private readonly catalog: ModelCatalog
   private readonly quotaGate: QuotaGate
   private readonly providerConfig: ProviderConfig
+  private readonly transportMode: () => string
   private providerDisposal: (() => void) | undefined
   /** True when this fiber opened the domain (so it owns the close); false when reusing a facility-held one. */
   private openedDomain = false
@@ -163,6 +164,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
       maxOutputBytes: config.maxOutputBytes,
       graceMs: config.graceMs,
     }
+    this.transportMode = () => config.transport.get()
     this.catalog = new ModelCatalog(
       (command: string) => ctx.subprocess.resolveExecutable(command, undefined, undefined),
       async (argv) => {
@@ -325,6 +327,12 @@ export class AntigravityUseCasesService extends TypertRemoteService {
   @Remote('quota')
   async quota(): Promise<QuotaStatus> {
     return this.quotaGate.current()
+  }
+
+  /** Current transport mode for the panel's transport indicator. */
+  @Remote('transport')
+  async transport(): Promise<{ mode: string }> {
+    return { mode: this.transportMode() }
   }
 
   /**

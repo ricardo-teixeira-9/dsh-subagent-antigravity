@@ -289,6 +289,13 @@ const CONTRIBUTION = createTypertRemoteInfo({
       parameters: [],
       result: strictQuotaStatus(),
     },
+    'antigravityUseCases/transport': {
+      service: SERVICE,
+      description: 'Read the current transport mode (headless or acp).',
+      invocation: { kind: 'direct' },
+      parameters: [],
+      result: { mode: 'strict', typeSymbol: `${PACKAGE}#TransportStatus`, create: () => z.object({ mode: z.string() }), jsonSchema: { type: 'object' as const, additionalProperties: true } },
+    },
     'antigravityUseCases/setQuotaConfig': {
       service: SERVICE,
       description: 'Persist the quota-gate settings (enable, threshold, cache TTL) from the panel quota box.',
@@ -384,6 +391,7 @@ export function apply(ctx: ClientContext): void {
       configUnavailable: 'Settings are unavailable for this plugin entry.',
       configReadOnly: 'This document is read-only right now.',
       close: 'Close',
+      acpActive: 'ACP transport active — sessions use bidirectional JSON-RPC',
     },
   }), 'antigravity-use-cases: dictionaries')
   const t = ctx.locale.bind(NS)
@@ -420,6 +428,7 @@ export function apply(ctx: ClientContext): void {
       list: () => call<UseCase[]>('list'),
       models: () => call<AgyModelFamily[]>('models'),
       quota: () => call<QuotaStatus>('quota'),
+      transport: () => call<{ mode: string }>('transport'),
     setQuotaConfig: (input: { enabled?: boolean; thresholdPercent?: number; cacheTtlMs?: number; expectedRevision?: number }) =>
       call<{ ok: true; revision: number } | { ok: false; error: string }>('setQuotaConfig', input),
       create: (input: UseCaseInput) => call<UseCase>('create', input),
@@ -470,6 +479,7 @@ function PanelIcon() {
 /** The panel's remote face: use-case catalog plus the quota-gate knobs. */
 interface QuotaApi {
   quota(): Promise<{ ok: true; value: QuotaStatus } | { ok: false; error: string }>
+  transport(): Promise<{ ok: true; value: { mode: string } } | { ok: false; error: string }>
   setQuotaConfig(input: { enabled?: boolean; thresholdPercent?: number; cacheTtlMs?: number; expectedRevision?: number }): Promise<{ ok: true; value: { ok: true; revision: number } | { ok: false; error: string } } | { ok: false; error: string }>
 }
 
@@ -485,13 +495,15 @@ function UseCasePanel(props: Record<string, unknown>) {
   }
   const [state, setState] = React.useState<{ status: 'loading' | 'ready' | 'error'; items: UseCase[]; families: AgyModelFamily[]; error?: string }>({ status: 'loading', items: [], families: [] })
   const [quota, setQuota] = React.useState<QuotaStatus | null>(null)
+  const [transportMode, setTransportMode] = React.useState<string>('headless')
   const [editing, setEditing] = React.useState<UseCase | 'new' | null>(null)
   const [deleteError, setDeleteError] = React.useState<string | null>(null)
 
   const refresh = React.useCallback(async () => {
-    const [listResult, modelsResult, quotaResult] = await Promise.all([api.list(), api.models(), api.quota()])
+    const [listResult, modelsResult, quotaResult, transportResult] = await Promise.all([api.list(), api.models(), api.quota(), api.transport()])
     if (!listResult.ok) { setState({ status: 'error', items: [], families: [], error: listResult.error }); return }
     if (quotaResult.ok) setQuota(quotaResult.value)
+    if (transportResult.ok) setTransportMode(transportResult.value.mode)
     setState({
       status: 'ready',
       items: listResult.value,
@@ -520,6 +532,7 @@ function UseCasePanel(props: Record<string, unknown>) {
       h('p', { style: subtitleStyle }, t('subtitle')),
       h('button', { type: 'button', style: buttonStyle, onClick: () => setEditing('new') }, t('add')),
     ),
+    transportMode === 'acp' ? h('div', { style: acpBadgeStyle }, t('acpActive')) : null,
     state.status === 'ready' && state.error !== undefined ? h('p', { style: warningStyle }, t('modelsError'), ': ', state.error) : null,
     deleteError !== null ? h('p', { style: errorStyle }, t('deleteError'), ': ', deleteError) : null,
     quota !== null ? h(QuotaSummary, { t, quota, api }) : null,
@@ -853,3 +866,4 @@ const quotaBreachStyle: CSSProperties = { color: 'var(--dsw-alias-state-warning-
 const quotaEditStyle: CSSProperties = { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', padding: '4px 0' }
 const inlineLabelStyle: CSSProperties = { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: 'var(--dsw-alias-label-secondary)' }
 const inlineInputStyle: CSSProperties = { width: 64, padding: '4px 6px', fontSize: 13, borderRadius: 6, border: '0.5px solid var(--dsw-alias-border-l3)', background: 'var(--dsw-alias-bg-base)', color: 'var(--dsw-alias-label-primary)' }
+const acpBadgeStyle: CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 6, padding: '4px 10px', borderRadius: 6, background: 'var(--dsw-alias-bg-tertiary, rgba(59,130,246,0.1))', color: 'var(--dsw-alias-label-secondary)', fontSize: 12, border: '0.5px solid var(--dsw-alias-border-l2, rgba(59,130,246,0.3))' }
