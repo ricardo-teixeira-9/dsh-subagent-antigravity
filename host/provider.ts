@@ -25,6 +25,7 @@ import {
   type SubagentRun,
 } from '@deepseek-ai/dsh-subagent'
 import { matchUseCase } from './matching.ts'
+import type { QuotaGate } from './quota.ts'
 import type { UseCase } from './types.ts'
 
 const DIAGNOSTIC_LIMIT = 4_096
@@ -104,6 +105,14 @@ export interface ProviderDeps {
   }
   /** Current stored use cases (read synchronously from the opened domain). */
   useCases(): readonly UseCase[]
+  /**
+   * Optional pre-delegation quota gate. When present, every start runs
+   * through it before the `agy` child spawns: a quota breach at or above the
+   * configured threshold raises a one-shot approval ask, and only a
+   * `allowed-once` grant starts the delegation (rejection/cancellation and a
+   * missing approval channel fail closed). A failed probe fails open.
+   */
+  quotaGate?: QuotaGate
 }
 
 export interface ProviderConfig {
@@ -195,6 +204,18 @@ export class AntigravityProvider implements SubagentProvider {
     const prompt = this.promptText(request.prompt)
     if (prompt === '') {
       throw new Error('subagent-antigravity: the delegation prompt is empty')
+    }
+
+    // Pre-delegation quota gate: when account quota usage is at or above the
+    // configured threshold, a one-shot approval ask must grant before the
+    // `agy` child may spawn (fail-closed on rejection/cancellation/unavailable).
+    if (this.deps.quotaGate !== undefined) {
+      await this.deps.quotaGate.ensure({
+        agent: request.parent,
+        signal: request.signal,
+        ...(request.label === undefined ? {} : { label: request.label }),
+        prompt,
+      })
     }
 
     // Resolve the executable before spawning (fails loud, not as ENOENT).

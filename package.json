@@ -1,7 +1,7 @@
 {
   "name": "dsh-subagent-antigravity",
-  "version": "0.3.0",
-  "description": "Delegate tasks to Google Antigravity through the official agy CLI in headless mode, with per-use-case model/effort/mode/sandbox routing managed from a sidebar panel.",
+  "version": "0.4.0",
+  "description": "Delegate tasks to Google Antigravity through the official agy CLI in headless mode, with per-use-case model/effort/mode/sandbox routing managed from a sidebar panel and a configurable pre-delegation quota gate.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -59,6 +59,7 @@
     "@deepseek-ai/dsh-subprocess": ">=0.2.2-rc.5 <0.3",
     "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.5 <0.3",
     "@deepseek-ai/dsh-storage-domain": ">=0.2.2-rc.5 <0.3",
+    "@deepseek-ai/dsh-user-approval": ">=0.2.2-rc.5 <0.3",
     "@deepseek-ai/schemastery": "^3.18.4",
     "zod": "^4.6.6"
   },
@@ -71,6 +72,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --experimental-strip-types host/*.test.ts"
   }
 }

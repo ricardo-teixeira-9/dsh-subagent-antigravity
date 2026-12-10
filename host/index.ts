@@ -11,12 +11,13 @@
 
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { Context, Service } from '@deepseek-ai/cordis'
+import { Context, Service, type Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { RemoteError, Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { AntigravityProvider, type ProviderConfig } from './provider.ts'
 import { ModelCatalog } from './models.ts'
+import { QuotaGate, type QuotaGateConfig, type QuotaStatus } from './quota.ts'
 import { useCaseDomain } from './domain.ts'
 import { EFFORT_LEVELS, AGY_MODES, type AgyModelFamily, type UseCase, type UseCaseInput, type UseCaseUpdate } from './types.ts'
 
@@ -67,11 +68,22 @@ export interface Config {
   readonly printTimeoutMs: number
   readonly maxOutputBytes: number
   readonly graceMs: number
+  /** Live-editable from the Plugins page; the runtime reads them through `.get()`. */
+  readonly quotaCheckEnabled: Volatile<boolean>
+  readonly quotaUsageThresholdPercent: Volatile<number>
+  readonly quotaCacheTtlMs: Volatile<number>
 }
 
 function invalid(message: string): RemoteError<'antigravity-use-cases/input-invalid'> {
   return new RemoteError('antigravity-use-cases/input-invalid', message, {})
 }
+
+/**
+ * Loader entry id of the host row that owns the quota-gate config. The settings
+ * service keys every namespace by this id, so the panel's quota box persists
+ * threshold edits through `settings.update(SETTINGS_ENTRY_ID, …)`.
+ */
+const SETTINGS_ENTRY_ID = 'subagent-antigravity'
 
 function notFound(id: string): RemoteError<'antigravity-use-cases/not-found'> {
   return new RemoteError('antigravity-use-cases/not-found', `use case ${JSON.stringify(id)} was not found`, {})
@@ -100,7 +112,11 @@ function validateMode(mode: string): void {
 export class AntigravityUseCasesService extends TypertRemoteService {
   static inject = ['subagents', 'subprocess', 'storageDomain']
 
-  static Config: z<{ providerName?: string; command?: string; mode?: string; model?: string; effort?: string; extraArgs?: string[]; printTimeoutMs?: number; maxOutputBytes?: number; graceMs?: number }, Config> = z.object({
+  static Config: z<{
+    providerName?: string; command?: string; mode?: string; model?: string; effort?: string
+    extraArgs?: string[]; printTimeoutMs?: number; maxOutputBytes?: number; graceMs?: number
+    quotaCheckEnabled?: boolean; quotaUsageThresholdPercent?: number; quotaCacheTtlMs?: number
+  }, Config> = z.object({
     providerName: z.string().default('antigravity'),
     command: z.string().default('agy'),
     mode: z.string().default('accept-edits'),
@@ -110,10 +126,19 @@ export class AntigravityUseCasesService extends TypertRemoteService {
     printTimeoutMs: z.number().default(3_600_000),
     maxOutputBytes: z.number().default(16 * 1024 * 1024),
     graceMs: z.number().default(5_000),
+    // Pre-delegation quota gate: before each delegation, probe `agy usage`
+    // and ask the user for one-shot permission (through ctx.approval) when
+    // any quota bucket's usage is at or above the threshold percent.
+    // The fields are volatile so the Plugins page's generated configuration
+    // form renders them (dsh-settings only projects volatile fields).
+    quotaCheckEnabled: z.boolean().default(false).volatile(),
+    quotaUsageThresholdPercent: z.number().min(0).max(100).default(80).volatile(),
+    quotaCacheTtlMs: z.number().min(1_000).default(60_000).volatile(),
   })
 
   private readonly ready: Promise<Domain<typeof useCaseDomain>>
   private readonly catalog: ModelCatalog
+  private readonly quotaGate: QuotaGate
   private readonly providerConfig: ProviderConfig
   private providerDisposal: (() => void) | undefined
   /** True when this fiber opened the domain (so it owns the close); false when reusing a facility-held one. */
@@ -150,6 +175,40 @@ export class AntigravityUseCasesService extends TypertRemoteService {
       },
       config.command,
     )
+    // Live accessors over the volatile Config references: the loader commits
+    // card edits into these references in place, so each gate check reads the
+    // current values without a restart.
+    const quotaGateConfig: QuotaGateConfig = {
+      enabled: () => config.quotaCheckEnabled.get(),
+      thresholdPercent: () => config.quotaUsageThresholdPercent.get(),
+      cacheTtlMs: () => config.quotaCacheTtlMs.get(),
+      toolName: `subagent:${config.providerName}`,
+    }
+    this.quotaGate = new QuotaGate(
+      {
+        resolveExecutable: (command: string) => ctx.subprocess.resolveExecutable(command, undefined, undefined),
+        run: async (argv) => {
+          const handle = ctx.subprocess.spawn({
+            argv,
+            cwd: homedir(),
+            stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 * 1024 }, stderr: { maxBytes: 64 * 1024 } },
+            graceMs: 5_000,
+          })
+          const outcome = await handle.done
+          if (outcome.exitCode !== 0) {
+            const stderr = handle.collected.stderr?.readFrom(0).text ?? ''
+            throw new Error(`agy usage failed (exit ${String(outcome.exitCode)}): ${stderr.slice(0, 500)}`)
+          }
+          return handle.collected.stdout?.readFrom(0).text ?? ''
+        },
+        command: config.command,
+      },
+      quotaGateConfig,
+      // The approval seam is composed by the base bundle; consume it
+      // opportunistically so a deployment without it degrades to the gate's
+      // documented fail-closed behaviour instead of failing plugin load.
+      () => ctx.get('approval'),
+    )
     this.ready = this.openDomain(ctx)
     ctx.effect(() => {
       let disposed = false
@@ -161,6 +220,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
           {
             subprocess: ctx.subprocess,
             useCases: () => [...domain.table('use_cases').entries()].map(([, value]) => value),
+            quotaGate: this.quotaGate,
           },
           this.providerConfig,
         ))
@@ -207,6 +267,55 @@ export class AntigravityUseCasesService extends TypertRemoteService {
   @Remote('models')
   async models(): Promise<readonly AgyModelFamily[]> {
     return this.catalog.list()
+  }
+
+  /** Current Antigravity account quota status for the panel (probes when stale). */
+  @Remote('quota')
+  async quota(): Promise<QuotaStatus> {
+    return this.quotaGate.current()
+  }
+
+  /**
+   * Persist the quota-gate settings from the sidebar panel's quota box.
+   *
+   * Writes through the host settings service (`ctx.get('settings')`), the same
+   * volatile-config seam the Plugins page's Configure form uses: the loader
+   * commits the change into the running fiber's volatile references, so the
+   * next gate check reads the new values without a restart. `expectedRevision`
+   * guards against a concurrent edit; pass `undefined` to write unconditionally.
+   */
+  @Remote('setQuotaConfig')
+  async setQuotaConfig(input: {
+    enabled?: boolean
+    thresholdPercent?: number
+    cacheTtlMs?: number
+    expectedRevision?: number
+  }): Promise<{ ok: true; revision: number } | { ok: false; error: string }> {
+    const settings = this.ctx.get('settings') as
+      | { update(ns: string, patch: Record<string, unknown>, expected?: number): Promise<unknown>; describe(): { ns: string; revision: number }[] }
+      | undefined
+    if (settings === undefined) {
+      return { ok: false, error: 'the settings service is not composed; the quota threshold cannot be saved' }
+    }
+    const patch: Record<string, unknown> = {}
+    if (typeof input.enabled === 'boolean') patch.quotaCheckEnabled = input.enabled
+    if (typeof input.thresholdPercent === 'number' && Number.isFinite(input.thresholdPercent)
+      && input.thresholdPercent >= 0 && input.thresholdPercent <= 100) {
+      patch.quotaUsageThresholdPercent = input.thresholdPercent
+    }
+    if (typeof input.cacheTtlMs === 'number' && Number.isFinite(input.cacheTtlMs) && input.cacheTtlMs >= 1000) {
+      patch.quotaCacheTtlMs = input.cacheTtlMs
+    }
+    if (Object.keys(patch).length === 0) {
+      return { ok: false, error: 'no valid quota setting was supplied' }
+    }
+    try {
+      await settings.update(SETTINGS_ENTRY_ID, patch, input.expectedRevision)
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+    const row = settings.describe().find(candidate => candidate.ns === SETTINGS_ENTRY_ID)
+    return { ok: true, revision: row?.revision ?? 0 }
   }
 
   /** Create one use case. */

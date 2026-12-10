@@ -11,6 +11,13 @@ routing (model, effort, mode, sandbox).
   delegation spawns `agy` in headless mode (`-p <prompt> --output-format json`),
   parses the JSON envelope, and returns the final response as the child's
   output.
+- **Quota gate** — before each delegation, probes the account quota through
+  `agy usage --json` (cached, TTL-configurable). When any quota bucket's usage
+  (`100% − remaining_fraction`) is at or above the configured threshold, a
+  one-shot Allow/Reject permission ask is raised through DSH's approval seam;
+  only Allow starts the delegation. Reject, cancel, and a missing approval
+  channel fail closed with a model-facing diagnostic; a failed probe fails
+  open so `agy`'s own error surfaces.
 - The child never sees the parent conversation: it receives only the task
   prompt. Runs are one-shot (no follow-up messages), and the harness — not
   Antigravity — owns integration and verification of the produced artifact
@@ -62,6 +69,9 @@ The `subagent-antigravity` row in `cordis.patch.yml` accepts:
 | `printTimeoutMs` | `3600000` | Hard wall-clock bound per delegation; `0` waits indefinitely |
 | `maxOutputBytes` | `16777216` | stdout collection cap; overflow keeps the tail |
 | `graceMs` | `5000` | Termination grace for the managed process |
+| `quotaCheckEnabled` | `true` | Probe `agy usage` before each delegation and gate on quota |
+| `quotaUsageThresholdPercent` | `80` | Ask for permission when any bucket's usage is at or above this percent |
+| `quotaCacheTtlMs` | `60000` | Reuse a quota probe result for this long before re-probing |
 
 ## Limitations
 

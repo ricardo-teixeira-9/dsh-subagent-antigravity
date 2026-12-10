@@ -22,6 +22,14 @@
         printTimeoutMs: 3600000
         maxOutputBytes: 16777216
         graceMs: 5000
+        # Pre-delegation quota gate: before each delegation, probe `agy usage`
+        # and, when any quota bucket's usage is at or above the threshold
+        # percent, ask the user for one-shot permission (Allow/Reject card)
+        # before the `agy` child may spawn. Rejection, cancellation, or a
+        # missing approval channel fail closed; a failed probe fails open.
+        quotaCheckEnabled: true
+        quotaUsageThresholdPercent: 80
+        quotaCacheTtlMs: 60000
 
     - id: tool-subagent-antigravity
       name: '@deepseek-ai/dsh-tool-subagent'
