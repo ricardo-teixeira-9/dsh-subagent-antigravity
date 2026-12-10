@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ricardo-teixeira/dsh-subagent-antigravity"
+    "url": "https://github.com/ricardo-teixeira-9/dsh-subagent-antigravity"
   },
   "keywords": [
     "dsh",
@@ -37,6 +37,7 @@
     "icon.svg",
     "icon-monochrome.svg",
     "README.md",
+    "ROADMAP.md",
     "LICENSE"
   ],
   "dsh": {

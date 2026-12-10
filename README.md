@@ -1,17 +1,18 @@
 # dsh-subagent-antigravity
 
-A [DeepSeek Harness](https://github.com/deepseek-ai/dsh) (DSH) plugin that delegates tasks to **Google Antigravity** through the official [`agy`](https://antigravity.google) CLI in headless mode — a stronger external worker (Gemini tiers, Claude, Orchestrator) for hard tasks, implementation, reviews, and parallel work. Antigravity runs in a workspace; DSH integrates, verifies, and reports its output.
+Delegate tasks to **Google Antigravity** from [DeepSeek Harness](https://github.com/deepseek-ai/dsh) (DSH) through the official [`agy`](https://antigravity.google) CLI — a stronger external worker (Gemini tiers, Claude, Orchestrator) for hard implementation, reviews, and parallel work. Antigravity produces the artifact in a workspace; DSH integrates, verifies, and reports its output.
 
-The plugin also ships a **sidebar panel** where you define *use cases*: natural-language task descriptions pinned to a specific model, reasoning effort, execution mode, and sandbox setting. When you delegate a task, the plugin matches it against your use cases and applies the matched route automatically.
+This plugin is the one in its category that **thinks before it spends**: it probes your Antigravity quota before every delegation and asks for your permission when usage is high, and it routes each task to a model/effort/mode/sandbox you pinned for that kind of work. No other Antigravity subagent plugin gates on quota or routes per use case.
 
-## Features
+## Highlights
 
-- **Headless delegation** — drives the official `agy` binary (argv only, never a shell) via DSH's `subprocess` seam; the child never sees the parent conversation.
-- **Per-use-case routing** — match a task description against stored use cases and pin `--model`, `--effort`, `--mode`, and `--sandbox` per match.
-- **Quota gate** — before each delegation, probe `agy usage --json` and ask for one-shot permission (an Allow/Reject card in the chat) when any quota bucket's usage is at or above a configurable threshold; rejection, cancellation, or a missing approval channel fail closed, and a failed probe fails open.
+- **Pre-delegation quota gate** — before each delegation, probe `agy usage --json` and raise a one-shot Allow/Reject permission ask when any quota bucket's usage is at or above a configurable threshold. Rejection, cancellation, or a missing approval channel fail closed; a failed probe fails open. Live-editable from the sidebar quota box or the plugin card — no restart.
+- **Per-use-case routing** — a sidebar panel where you define *use cases*: natural-language task descriptions pinned to a specific model, reasoning effort, execution mode, and sandbox. Delegated tasks are matched against your use cases and the matched route is applied automatically.
+- **Headless delegation** — drives the official `agy` binary (argv only, never a shell) via DSH's `subprocess` seam; the child never sees the parent conversation and returns only its final answer.
 - **Model catalog** — the panel reads `agy models` and groups models into families with their effort tiers; effort options are filtered per selected model.
-- **Structured output** — parses the `agy` JSON envelope defensively and surfaces diagnostics (including the headless auto-denial signature) back to the agent.
+- **Structured output & diagnostics** — parses the `agy` JSON envelope defensively and surfaces actionable diagnostics (including the headless auto-denial signature) back to the agent.
 - **Durable storage** — use cases live in a DSH storage domain (`antigravity_use_cases`), validated by a zod schema at the boundary.
+- **Safe by default** — only the official `agy` binary is invoked; no credentials are extracted, no Google endpoints are called directly, and `--dangerously-skip-permissions` is deliberately not exposed.
 
 ## Prerequisites
 
@@ -96,7 +97,7 @@ Matching is token-based: explicit keyword hits score highest, then description-t
 
 When `quotaCheckEnabled` is true, every delegation first probes the account quota through the official `agy usage --json` command (results cached for `quotaCacheTtlMs`). If any quota bucket's usage — `100% − remaining_fraction`, per group — is **at or above** `quotaUsageThresholdPercent`, the plugin raises a one-shot permission ask through DSH's approval seam: an Allow/Reject card appears in the conversation, and the delegation starts only on **Allow**. Rejecting, cancelling, or having no approval channel available all fail closed with a model-facing diagnostic (the delegation is not started and the model is told not to retry unless you ask). A failed probe (e.g. `agy` not installed or unauthenticated) fails **open** so the delegation surfaces `agy`'s own error.
 
-The Antigravity sidebar panel shows the current quota per bucket and lets you **edit the threshold and the enable switch right in that box**: a "Quota check" checkbox and a "Threshold (% used)" field with a Save button sit above the per-bucket usage rows. Saving writes through the host settings service (the same volatile-config seam the Plugins page's Configure form uses), so the host-side quota gate picks up the change live without a restart. The threshold, the enable switch, and the probe cache lifetime can also be edited on the plugin's card in **Plugins → dsh-subagent-antigravity → subagent-antigravity** (a "Quota gate" section renders on that card).
+The Antigravity sidebar panel shows the current quota per bucket and lets you **edit the threshold and the enable switch right in that box**: a "Quota check" checkbox and a "Threshold (% used)" field with a Save button sit above the per-bucket usage rows. Saving writes through the host settings service (the same volatile-config seam the Plugins page's Configure form uses), so the host-side quota gate picks up the change live without a restart. The threshold, the enable switch, and the probe cache lifetime can also be edited on the plugin's card in **Plugins → dsh-subagent-antigravity → subagent-antigravity**.
 
 ## Development
 
