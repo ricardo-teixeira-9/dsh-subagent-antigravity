@@ -1,18 +1,44 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Headless Model Router Plugin Icon">
   <defs>
-    <linearGradient id="ag-grad" x1="0%" y1="100%" x2="100%" y2="0%">
-      <stop offset="0%" style="stop-color:#4f46e5"/>
-      <stop offset="50%" style="stop-color:#7c3aed"/>
-      <stop offset="100%" style="stop-color:#a855f7"/>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#1E293B" />
     </linearGradient>
-    <linearGradient id="ag-trail" x1="0%" y1="100%" x2="100%" y2="0%">
-      <stop offset="0%" style="stop-color:#4f46e5;stop-opacity:0.3"/>
-      <stop offset="100%" style="stop-color:#a855f7;stop-opacity:0.8"/>
+    <linearGradient id="route-top" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#22D3EE" />
+    </linearGradient>
+    <linearGradient id="route-mid" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#818CF8" />
+    </linearGradient>
+    <linearGradient id="route-bot" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366F1" />
+      <stop offset="100%" stop-color="#C084FC" />
     </linearGradient>
   </defs>
-  <path d="M96 416 Q128 256 256 192 Q384 128 416 96" fill="none" stroke="url(#ag-trail)" stroke-width="24" stroke-linecap="round" opacity="0.6"/>
-  <path d="M256 64 L320 192 L288 192 L288 320 L224 320 L224 192 L192 192 Z" fill="url(#ag-grad)"/>
-  <path d="M224 320 Q208 384 192 416 Q224 384 256 400 Q288 384 320 416 Q304 384 288 320 Z" fill="url(#ag-grad)" opacity="0.7"/>
-  <circle cx="256" cy="64" r="16" fill="#a855f7" opacity="0.9"/>
-  <circle cx="256" cy="64" r="8" fill="#e0e7ff"/>
+
+  
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg-grad)" stroke="#334155" stroke-width="2" />
+
+  
+  <path d="M 24 53 L 36 64 L 24 75" fill="none" stroke="#38BDF8" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" />
+
+  
+  <path d="M 55 64 C 73 64, 73 36, 96 36" fill="none" stroke="url(#route-top)" stroke-width="5" stroke-linecap="round" opacity="0.85" />
+  <path d="M 55 64 L 96 64" fill="none" stroke="url(#route-mid)" stroke-width="5.5" stroke-linecap="round" />
+  <path d="M 55 64 C 73 64, 73 92, 96 92" fill="none" stroke="url(#route-bot)" stroke-width="5" stroke-linecap="round" opacity="0.85" />
+
+  
+  <circle cx="55" cy="64" r="11" fill="#38BDF8" opacity="0.2" />
+  <circle cx="55" cy="64" r="6.5" fill="#F8FAFC" />
+
+  
+  <circle cx="96" cy="36" r="8.5" fill="#22D3EE" />
+  
+  
+  <circle cx="96" cy="64" r="14.5" fill="#818CF8" opacity="0.22" />
+  <circle cx="96" cy="64" r="9.5" fill="#818CF8" stroke="#E0E7FF" stroke-width="2" />
+
+  <circle cx="96" cy="92" r="8.5" fill="#C084FC" />
 </svg>
