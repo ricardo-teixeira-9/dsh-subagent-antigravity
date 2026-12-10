@@ -39,20 +39,6 @@ declare module '@deepseek-ai/cordis' {
       /** Version counter of a slot's occupants; changes on every register/unregister. */
       getVersion(name: string): number
     }
-    /**
-     * Live configuration forms (dsh-client-ui-settings). `get(entryId)` returns
-     * the controller for one settings namespace — the loader entry id of a
-     * plugin row, e.g. `dsh-subagent-antigravity#subagent-antigravity` — whose
-     * snapshot/mutate pair is exactly what the plugin-manager config page
-     * binds. Declared locally because the shipped client bundles are untyped.
-     */
-    configForms: {
-      get(entryId: string): {
-        getSnapshot(): ConfigFormSnapshot
-        subscribe(listener: () => void): () => void
-        mutate(ops: readonly ConfigPathOp[], expectedRevision?: number): Promise<boolean>
-      }
-    }
     /** Remote gateway (dsh-api-remotes). */
     remote: {
       $mount(contribution: unknown): Promise<void>
@@ -72,16 +58,6 @@ const NAMESPACE = 'antigravityUseCases'
  * entry id of the host row (`subagent-antigravity` in a default profile).
  */
 const ROW_CONFIG_KEY = `${PACKAGE}#subagent-antigravity`
-/**
- * Settings namespace of the host row that owns the quota-gate config. The
- * settings service keys every form by the loader entry id (`ns: entry.options.id`),
- * and the plugin manager binds the row's Configure page with
- * `configForms.get(rowId)` — the bare entry id, NOT the `pkg#rowId` slot key.
- * The card section must use this same id so it reads/writes the same live
- * volatile projection the Configure page does.
- */
-const SETTINGS_ENTRY_ID = 'subagent-antigravity'
-
 /**
  * Local mirror of the plugin-manager's `plugins.row.config` owner props.
  * The shipped client bundles are untyped JS, so the real
@@ -111,17 +87,6 @@ interface RowConfigProps extends Record<string, unknown> {
   form?: ConfigPageForm | undefined
   t?: (key: string) => string
 }
-/**
- * Owner props of a `plugins.detail.section` registration. The plugin manager
- * renders list occupants with `{ subject }`; `form` is declared for the
- * (currently unrendered) case where a future manager pass supplies one.
- */
-interface DetailSectionProps extends Record<string, unknown> {
-  subject?: { kind?: string; pkg?: { name?: string }; row?: { rowId?: string } } | undefined
-  form?: ConfigPageForm | undefined
-  t?: (key: string) => string
-}
-
 interface AgyModelTier { id: string; tier: string; label: string }
 interface AgyModelFamily { id: string; name: string; tiers: AgyModelTier[] }
 interface UseCase {
@@ -359,13 +324,9 @@ const CONTRIBUTION = createTypertRemoteInfo({
 // Panel
 // ---------------------------------------------------------------------------
 
-export const inject = ['slots', 'locale', 'remote', 'configForms']
+export const inject = ['slots', 'locale', 'remote']
 
 export function apply(ctx: ClientContext): void {
-  // Expose the client context to React components rendered through slots
-  // (which receive only their owner props, not the cordis context). The
-  // plugin-card quota section reads `ctx.configForms` through this handle.
-  ;(globalThis as { __dsh_ctx?: ClientContext }).__dsh_ctx = ctx
   ctx.effect(() => ctx.locale.register(NS, {
     en: {
       panel: 'Antigravity',
@@ -422,20 +383,6 @@ export function apply(ctx: ClientContext): void {
       configLoading: 'Loading settings…',
       configUnavailable: 'Settings are unavailable for this plugin entry.',
       configReadOnly: 'This document is read-only right now.',
-      cardQuotaTitle: 'Quota gate',
-      cardThreshold: 'Permission threshold (% usage)',
-      cardThresholdHelp: 'A bucket\u2019s usage is a percentage 0–100. When any bucket reaches this percentage, delegations ask for permission before the `agy` child may spawn.',
-      cardEnable: 'Ask for permission before delegating when quota is high',
-      cardEnableHelp: 'Before each delegation, the plugin probes the Antigravity usage quota; when any bucket reaches the threshold, you are asked for permission first.',
-      cardCacheTtl: 'Probe cache lifetime (ms)',
-      cardCacheTtlHelp: 'How long a quota probe result is reused before probing again (minimum 1000 ms).',
-      cardSave: 'Save settings',
-      cardSaving: 'Saving…',
-      cardSaved: 'Settings saved.',
-      cardSaveError: 'Could not save. The document changed elsewhere; reopen to retry.',
-      cardLoading: 'Loading settings…',
-      cardUnavailable: 'Settings are unavailable for this plugin entry.',
-      cardReadOnly: 'This document is read-only right now.',
       close: 'Close',
     },
   }), 'antigravity-use-cases: dictionaries')
@@ -499,21 +446,6 @@ export function apply(ctx: ClientContext): void {
     key: ROW_CONFIG_KEY,
     locale: NS,
   }, QuotaConfigEntry)), 'antigravity-use-cases: row config')
-
-  // Plugin-card quota section. The manager renders `plugins.detail.section`
-  // list occupants on every detail view (package, row, item) with only
-  // `{ subject }` as props, so this component must not rely on an injected
-  // form; it fetches its own live volatile projection through
-  // `ctx.configForms.get(ROW_CONFIG_KEY)` (the same controller the row's
-  // Configure page binds) and re-renders on snapshot changes. Renders only
-  // while the subject is this plugin's row, so it stays invisible on other
-  // cards. Saves go through the same settings mutate path, so the host-side
-  // quota gate picks them up live without a restart.
-  ctx.effect(() => ctx.slots.inject('plugins.detail.section', () => ctx.slots.register({
-    name: 'plugins.detail.section',
-    id: 'antigravity-quota-section',
-    locale: NS,
-  }, PluginCardQuotaSection)), 'antigravity-use-cases: plugin card quota section')
 }
 
 interface RemoteHandle { [method: string]: (...args: unknown[]) => Promise<unknown> }
@@ -801,121 +733,6 @@ function QuotaSummary(props: { t: (key: string) => string; quota: QuotaStatus; a
   )
 }
 
-/**
- * Quota gate section rendered inside the plugin card (Plugins → this plugin).
- *
- * The plugin manager renders `plugins.detail.section` list occupants on every
- * detail view with only `{ subject }` as props, so this component cannot rely
- * on an injected form. It binds the row's volatile config projection directly
- * through `ctx.configForms.get(ROW_CONFIG_KEY)` — the same controller the row's
- * Configure page uses — and re-renders on snapshot changes. Renders only while
- * the subject identifies this plugin's row (`pkg.name === PACKAGE` and, when a
- * row id is present, `row.rowId === 'subagent-antigravity'`), so it stays
- * invisible on other plugin cards. Saves go through the same settings mutate
- * path, so the host-side quota gate picks them up live without a restart.
- */
-function PluginCardQuotaSection(props: DetailSectionProps) {
-  const { createElement: h } = React
-  const t = props.t ?? ((key: string) => key)
-  // Only render on this plugin's row card; bail on other subjects (bundle,
-  // item, or a different row) so the section stays invisible elsewhere.
-  const subject = props.subject
-  if (subject === undefined) return null
-  if (subject.pkg?.name !== PACKAGE) return null
-  if (subject.row !== undefined && subject.row.rowId !== undefined && subject.row.rowId !== 'subagent-antigravity') return null
-  return h(PluginCardQuotaForm, { t })
-}
-
-/**
- * Live-editable quota gate settings for the plugin card. Fetches its own
- * volatile projection through `ctx.configForms` so it does not depend on the
- * plugin manager injecting a form (it does not for `plugins.detail.section`).
- */
-function PluginCardQuotaForm(props: { t: (key: string) => string }) {
-  const { createElement: h } = React
-  const { t } = props
-  const ctx = (globalThis as { __dsh_ctx?: ClientContext }).__dsh_ctx
-  if (ctx === undefined || ctx.configForms === undefined) {
-    return h('p', { style: mutedStyle }, t('cardUnavailable'))
-  }
-  const form = ctx.configForms.get(SETTINGS_ENTRY_ID)
-  const [snapshot, setSnapshot] = React.useState<ConfigFormSnapshot>(form.getSnapshot())
-  React.useEffect(() => form.subscribe(() => setSnapshot(form.getSnapshot())), [form])
-  const { state } = { state: snapshot }
-  if (state.status === 'loading') return h('p', { style: mutedStyle }, t('cardLoading'))
-  if (state.status === 'unavailable') return h('p', { style: warningStyle }, t('cardUnavailable'))
-  const value = state.value
-  const enabled = typeof value?.quotaCheckEnabled === 'boolean' ? value.quotaCheckEnabled : false
-  const thresholdRaw = typeof value?.quotaUsageThresholdPercent === 'number' ? value.quotaUsageThresholdPercent : 80
-  const ttlRaw = typeof value?.quotaCacheTtlMs === 'number' ? value.quotaCacheTtlMs : 60000
-  const [enabledDraft, setEnabledDraft] = React.useState(enabled)
-  const [thresholdDraft, setThresholdDraft] = React.useState(String(thresholdRaw))
-  const [ttlDraft, setTtlDraft] = React.useState(String(ttlRaw))
-  const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState<string | null>(null)
-  const [saved, setSaved] = React.useState(false)
-  const revision = state.revision
-  React.useEffect(() => {
-    setEnabledDraft(typeof value?.quotaCheckEnabled === 'boolean' ? value.quotaCheckEnabled : false)
-    setThresholdDraft(String(typeof value?.quotaUsageThresholdPercent === 'number' ? value.quotaUsageThresholdPercent : 80))
-    setTtlDraft(String(typeof value?.quotaCacheTtlMs === 'number' ? value.quotaCacheTtlMs : 60000))
-    setError(null)
-    setSaved(false)
-  }, [revision])
-  const submit = async (event: { preventDefault(): void }) => {
-    event.preventDefault()
-    const threshold = Number(thresholdDraft)
-    const ttl = Number(ttlDraft)
-    if (!Number.isFinite(threshold) || threshold < 0 || threshold > 100) { setError(t('cardSaveError')); return }
-    if (!Number.isFinite(ttl) || ttl < 1000) { setError(t('cardSaveError')); return }
-    setBusy(true)
-    setError(null)
-    setSaved(false)
-    const ok = await form.mutate([
-      { op: 'set', path: ['quotaCheckEnabled'], value: enabledDraft },
-      { op: 'set', path: ['quotaUsageThresholdPercent'], value: threshold },
-      { op: 'set', path: ['quotaCacheTtlMs'], value: ttl },
-    ], revision)
-    setBusy(false)
-    if (ok) setSaved(true)
-    else setError(t('cardSaveError'))
-  }
-  return h('section', { style: cardSectionStyle, 'data-antigravity-quota-card': true },
-    h('h4', { style: cardSectionTitleStyle }, t('cardQuotaTitle')),
-    h('form', { style: formStyle, onSubmit: submit },
-      h('label', { style: checkboxLabelStyle },
-        h('input', {
-          type: 'checkbox', style: checkboxStyle, checked: enabledDraft,
-          disabled: !state.writable,
-          onChange: (event: { target: { checked: boolean } }) => { setEnabledDraft(event.target.checked); setSaved(false) },
-        }),
-        t('cardEnable'),
-        h('span', { style: helpStyle }, t('cardEnableHelp')),
-      ),
-      h('label', { style: labelStyle }, t('cardThreshold'),
-        h('input', {
-          style: inputStyle, type: 'number', min: 0, max: 100, step: 1,
-          value: thresholdDraft, disabled: !state.writable || !enabledDraft,
-          onChange: (event: { target: { value: string } }) => { setThresholdDraft(event.target.value); setSaved(false) },
-        }),
-        h('span', { style: helpStyle }, t('cardThresholdHelp'))),
-      h('label', { style: labelStyle }, t('cardCacheTtl'),
-        h('input', {
-          style: inputStyle, type: 'number', min: 1000, step: 1000,
-          value: ttlDraft, disabled: !state.writable || !enabledDraft,
-          onChange: (event: { target: { value: string } }) => { setTtlDraft(event.target.value); setSaved(false) },
-        }),
-        h('span', { style: helpStyle }, t('cardCacheTtlHelp'))),
-      !state.writable ? h('p', { style: warningStyle }, t('cardReadOnly')) : null,
-      error !== null ? h('p', { style: errorStyle }, error) : null,
-      saved ? h('p', { style: mutedStyle }, t('cardSaved')) : null,
-      h('div', { style: formActionsStyle },
-        h('button', { type: 'submit', style: buttonStyle, disabled: busy || !state.writable }, busy ? t('cardSaving') : t('cardSave')),
-      ),
-    ),
-  )
-}
-
 function UseCaseForm(props: {
   t: (key: string) => string
   initial?: UseCase
@@ -1032,8 +849,6 @@ const quotaBoxStyle: CSSProperties = { display: 'flex', flexDirection: 'column',
 const quotaListStyle: CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, margin: 0, padding: 0, listStyle: 'none' }
 const quotaRowStyle: CSSProperties = { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 13 }
 const quotaOkStyle: CSSProperties = { color: 'var(--dsw-alias-label-primary)' }
-const cardSectionStyle: CSSProperties = { display: 'flex', flexDirection: 'column', gap: 8 }
-const cardSectionTitleStyle: CSSProperties = { margin: 0, fontSize: 15, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' }
 const quotaBreachStyle: CSSProperties = { color: 'var(--dsw-alias-state-warning-primary, #b45309)', fontWeight: 600 }
 const quotaEditStyle: CSSProperties = { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', padding: '4px 0' }
 const inlineLabelStyle: CSSProperties = { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: 'var(--dsw-alias-label-secondary)' }
