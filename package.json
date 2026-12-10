@@ -26,6 +26,7 @@
     "./client": "./dist/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
+    "./icon-monochrome": "./icon-monochrome.svg",
     "./package.json": "./package.json"
   },
   "files": [
@@ -34,6 +35,7 @@
     "locale/*.json",
     "docs",
     "icon.svg",
+    "icon-monochrome.svg",
     "README.md",
     "LICENSE"
   ],
