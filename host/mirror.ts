@@ -144,8 +144,8 @@ export class SessionMirror {
       ...(handle === undefined ? {} : { handle }),
       storedCount: 0,
       persistChain: Promise.resolve(),
-      turn: 0,
-      step: 0,
+      turn: 1,
+      step: 1,
       openToolCalls: new Map(),
       opened: false,
       closed: false,
@@ -163,8 +163,8 @@ export class SessionMirror {
         provider: 'subagent-antigravity-acp',
         ...(opts.label === undefined ? {} : { label: opts.label }),
       })
-      session.append('turn/start', { turn: 0 })
-      session.append('step/start', { turn: 0, step: 0 })
+      session.append('turn/start', { turn: 1 })
+      session.append('step/start', { turn: 1, step: 1 })
       // The delegation prompt, as the turn's user message.
       session.append(
         'user/message',
