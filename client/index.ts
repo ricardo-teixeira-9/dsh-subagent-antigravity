@@ -1181,13 +1181,8 @@ function DelegationFooterButton(props: Record<string, unknown>) {
     // through this component's tree, so onClose/refresh handlers still work,
     // but the DOM never passes through the footer slot's clipped subtree).
     open ? createPortal(h(React.Fragment, null,
-      h('div', { style: overlayStyle, onClick: (event: React.MouseEvent) => {
-        // Only close when the click is directly on the overlay backdrop,
-        // not when it bubbles up from the window (belt-and-suspenders on
-        // top of the window's own stopPropagation).
-        if (event.target === event.currentTarget) setOpen(false)
-      } }),
-      h('div', { style: windowStyle, onClick: (event: React.MouseEvent) => { event.stopPropagation() } },
+      h('div', { style: overlayStyle }),
+      h('div', { style: windowStyle },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
           h('strong', { style: { fontSize: 15 } }, t('delegations')),
           h('button', {
