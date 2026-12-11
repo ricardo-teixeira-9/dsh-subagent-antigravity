@@ -85,7 +85,7 @@ describe('mirror-reader', () => {
     const store = new FakeSessionStore()
     await buildMirror(store, 'run-1', { label: 'review-task', prompt: 'inspect the repo' })
 
-    const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, fakeLogger)
+    const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, undefined, fakeLogger)
     assert.equal(runs.length, 1)
     const run = runs[0]
     assert.equal(run.sessionId, 'run-1')
@@ -118,7 +118,7 @@ describe('mirror-reader', () => {
     mirror.update('run-2', { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'failed', content: [{ type: 'text', text: 'boom' }] })
     await mirror.close('run-2', { kind: 'error', message: 'tool failed' })
 
-    const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, fakeLogger)
+    const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, undefined, fakeLogger)
     assert.equal(runs.length, 1)
     const result = runs[0].steps.find(step => step.kind === 'result')
     assert.equal(result?.isError, true)
@@ -133,7 +133,7 @@ describe('mirror-reader', () => {
     const foreign = store.create('foreign' as unknown as SessionId, { meta: { cwd: '/tmp/y' } })
     foreign.append('subagent/descriptor', { version: 3, mode: 'continuable', provider: 'spawn', label: 'other' })
 
-    const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, fakeLogger)
+    const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, undefined, fakeLogger)
     assert.equal(runs.length, 0)
   })
 
@@ -141,12 +141,12 @@ describe('mirror-reader', () => {
     const store = new FakeSessionStore()
     await buildMirror(store, 'run-3', { label: 'solo', prompt: 'go' })
 
-    const run = await readMirrorRun(store as unknown as SessionStore, undefined, 'run-3', fakeLogger)
+    const run = await readMirrorRun(store as unknown as SessionStore, undefined, undefined, 'run-3', fakeLogger)
     assert.ok(run)
     assert.equal(run.sessionId, 'run-3')
     assert.equal(run.label, 'solo')
 
-    assert.equal(await readMirrorRun(store as unknown as SessionStore, undefined, 'nope', fakeLogger), undefined)
+    assert.equal(await readMirrorRun(store as unknown as SessionStore, undefined, undefined, 'nope', fakeLogger), undefined)
   })
 
   it('lists runs newest first', async () => {
@@ -171,7 +171,7 @@ describe('mirror-reader', () => {
     // Now create the newer one via the normal mirror path.
     await buildMirror(store, 'new', { prompt: 'new' })
 
-    const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, fakeLogger)
+    const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, undefined, fakeLogger)
     assert.equal(runs.length, 2)
     assert.equal(runs[0].sessionId, 'new')
     assert.equal(runs[1].sessionId, 'old')
@@ -224,7 +224,7 @@ describe('mirror-reader', () => {
       location: { kind: 'jsonl', path },
     }])
 
-    const runs = await listMirrorRuns(store as unknown as SessionStore, persistence, fakeLogger)
+    const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
     assert.equal(runs.length, 1)
     assert.equal(runs[0].sessionId, 'run-cold')
     assert.equal(runs[0].label, 'cold-label')
@@ -246,7 +246,7 @@ describe('mirror-reader', () => {
       location: { kind: 'jsonl', path },
     }])
 
-    const runs = await listMirrorRuns(store as unknown as SessionStore, persistence, fakeLogger)
+    const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
     assert.equal(runs.length, 1)
     assert.equal(runs[0].sessionId, 'run-plain')
     const prompt = runs[0].steps.find(step => step.kind === 'prompt')
@@ -267,7 +267,7 @@ describe('mirror-reader', () => {
       location: { kind: 'jsonl', path },
     }])
 
-    const runs = await listMirrorRuns(store as unknown as SessionStore, persistence, fakeLogger)
+    const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
     assert.equal(runs.length, 1)
     // The torn line is skipped; the valid events still fold.
     const prompt = runs[0].steps.find(step => step.kind === 'prompt')
@@ -287,10 +287,10 @@ describe('mirror-reader', () => {
       { header: { id: 'run-b', origin: 'subagent', parentSession: 'parent-B', createdAt: 6000 }, location: { kind: 'jsonl', path: pathB } },
     ])
 
-    const all = await listMirrorRuns(store as unknown as SessionStore, persistence, fakeLogger)
+    const all = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
     assert.equal(all.length, 2)
 
-    const filtered = await listMirrorRuns(store as unknown as SessionStore, persistence, fakeLogger, 'parent-A')
+    const filtered = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger, 'parent-A')
     assert.equal(filtered.length, 1)
     assert.equal(filtered[0].sessionId, 'run-a')
   })
@@ -308,7 +308,7 @@ describe('mirror-reader', () => {
       location: { kind: 'jsonl', path },
     }])
 
-    const runs = await listMirrorRuns(store as unknown as SessionStore, persistence, fakeLogger)
+    const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
     assert.equal(runs.length, 1)
     assert.equal(runs[0].sessionId, 'run-dup')
   })
@@ -324,13 +324,13 @@ describe('mirror-reader', () => {
       location: { kind: 'jsonl', path },
     }])
 
-    const run = await readMirrorRun(store as unknown as SessionStore, persistence, 'run-solo', fakeLogger)
+    const run = await readMirrorRun(store as unknown as SessionStore, undefined, persistence, 'run-solo', fakeLogger)
     assert.ok(run)
     assert.equal(run.sessionId, 'run-solo')
     assert.equal(run.label, 'solo-label')
     const prompt = run.steps.find(step => step.kind === 'prompt')
     assert.equal(prompt?.text, 'solo cold')
 
-    assert.equal(await readMirrorRun(store as unknown as SessionStore, persistence, 'missing', fakeLogger), undefined)
+    assert.equal(await readMirrorRun(store as unknown as SessionStore, undefined, persistence, 'missing', fakeLogger), undefined)
   })
 })

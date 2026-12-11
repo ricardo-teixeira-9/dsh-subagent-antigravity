@@ -18,6 +18,7 @@ import { RemoteError, Remote, TypertRemoteService } from '@deepseek-ai/dsh-typer
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import type { SessionStore } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import type { SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
 import { AntigravityProvider, type ProviderConfig, type ProviderDeps } from './provider.ts'
 import { AcpAntigravityProvider, type AcpProviderConfig, type AcpProviderDeps } from './acp-provider.ts'
 import { AcpClient } from './acp-client.ts'
@@ -419,19 +420,19 @@ export class AntigravityUseCasesService extends TypertRemoteService {
   /** List the ACP mirror runs (delegation transcripts) for the panel. */
   @Remote('mirrors')
   async mirrors(): Promise<readonly MirrorRun[]> {
-    return listMirrorRuns(this.ctx.sessions, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, this.ctx.logger?.('subagent-antigravity-acp'))
+    return listMirrorRuns(this.ctx.sessions, this.ctx.get('sessionQuery') as SessionQueryEngine | undefined, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, this.ctx.logger?.('subagent-antigravity-acp'))
   }
 
   /** List ACP mirror runs delegated from one parent session (footer window). */
   @Remote('mirrorsForSession')
   async mirrorsForSession(parentSessionId: string): Promise<readonly MirrorRun[]> {
-    return listMirrorRuns(this.ctx.sessions, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, this.ctx.logger?.('subagent-antigravity-acp'), parentSessionId)
+    return listMirrorRuns(this.ctx.sessions, this.ctx.get('sessionQuery') as SessionQueryEngine | undefined, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, this.ctx.logger?.('subagent-antigravity-acp'), parentSessionId)
   }
 
   /** Read one ACP mirror run's folded steps by session id. */
   @Remote('mirrorSteps')
   async mirrorSteps(sessionId: string): Promise<readonly MirrorStep[]> {
-    const run = await readMirrorRun(this.ctx.sessions, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, sessionId, this.ctx.logger?.('subagent-antigravity-acp'))
+    const run = await readMirrorRun(this.ctx.sessions, this.ctx.get('sessionQuery') as SessionQueryEngine | undefined, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, sessionId, this.ctx.logger?.('subagent-antigravity-acp'))
     if (run === undefined) throw notFound(sessionId)
     return run.steps
   }

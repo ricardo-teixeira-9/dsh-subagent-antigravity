@@ -16,6 +16,7 @@
 import type { Session, SessionEvent, SessionHeader, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
 import type { Logger } from '@deepseek-ai/cordis'
 import type SessionPersistence from '@deepseek-ai/dsh-session-persistence'
+import type { SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
 import { readFile } from 'node:fs/promises'
 import { zstdDecompress } from 'node:zlib'
 
@@ -140,10 +141,15 @@ async function readColdEvents(
  * Sessions whose descriptor is missing or not ours are skipped.
  *
  * Merges live sessions (in-memory SessionStore) with cold/persisted sessions
- * (on-disk via SessionPersistence) so the delegation history survives restart.
+ * (on-disk via sessionQuery's live-preferred corpus) so the delegation history
+ * survives restart. The sessionQuery engine is the honest cold-read path: it
+ * resolves the persistence location, validates the format, and replays the log
+ * through the same reader the rest of the host uses. A raw persistence-list +
+ * manual-artifact-read fallback remains for engines that are not composed.
  *
  * @param sessions - the live in-memory session store.
- * @param persistence - the session persistence service, when composed.
+ * @param query - the session query engine, when composed (preferred cold path).
+ * @param persistence - raw session persistence service (fallback cold path).
  * @param logger - optional logger for cold-read diagnostics.
  * @param parentSessionId - when set, only mirrors delegated from this parent
  *   session are returned; the header check happens before any disk read, so
@@ -151,6 +157,7 @@ async function readColdEvents(
  */
 export async function listMirrorRuns(
   sessions: SessionStore,
+  query: SessionQueryEngine | undefined,
   persistence: SessionPersistence | undefined,
   logger?: Logger,
   parentSessionId?: string,
@@ -177,17 +184,47 @@ export async function listMirrorRuns(
     }
   }
 
-  // 2. Cold/persisted sessions (on-disk, not live in memory).
-  if (persistence !== undefined) {
+  // 2. Cold/persisted sessions via the sessionQuery corpus (preferred path).
+  //    The corpus is live-preferred and format-validated; listSessions gives
+  //    cloned headers, readSession replays the full log for non-live ids.
+  if (query !== undefined) {
+    try {
+      const records = await query.listSessions()
+      for (const record of records) {
+        const header = record.header
+        if (seen.has(header.id)) continue
+        if (header.origin !== 'subagent' || header.parentSession === undefined) continue
+        if (parentSessionId !== undefined && header.parentSession !== parentSessionId) continue
+        try {
+          // Live records are already covered by the in-memory pass above; only
+          // cold ids need a corpus read.
+          const events = record.live
+            ? undefined
+            : (await query.readSession(header.id)).events
+          if (events === undefined) continue
+          const run = foldMirror(header, events)
+          if (run !== undefined) runs.push(run)
+        } catch (error) {
+          logger?.warn(
+            `subagent-antigravity-acp: cold mirror fold failed for ${String(header.id)}: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      }
+    } catch (error) {
+      logger?.warn(
+        `subagent-antigravity-acp: sessionQuery cold scan failed: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+
+  // 3. Raw persistence fallback (when no sessionQuery engine is composed).
+  if (query === undefined && persistence !== undefined) {
     try {
       const snapshots = await persistence.list()
       for (const snap of snapshots) {
         const header = snap.header as SessionHeader
         if (seen.has(header.id)) continue
-        // Only bother reading logs for sessions that look like subagent mirrors.
         if (header.origin !== 'subagent' || header.parentSession === undefined) continue
-        // Pre-filter by parent before touching disk: the header carries the
-        // linkage, so unrelated subagent logs are never decompressed.
         if (parentSessionId !== undefined && header.parentSession !== parentSessionId) continue
         try {
           const events = await readColdEvents(snap.location, String(header.id), logger)
@@ -218,6 +255,7 @@ export async function listMirrorRuns(
  */
 export async function readMirrorRun(
   sessions: SessionStore,
+  query: SessionQueryEngine | undefined,
   persistence: SessionPersistence | undefined,
   sessionId: string,
   logger?: Logger,
@@ -235,8 +273,20 @@ export async function readMirrorRun(
     }
   }
 
-  // Try persisted: locate the snapshot first (cheap), then read its artifact.
-  if (persistence !== undefined) {
+  // Try the sessionQuery corpus (preferred cold path).
+  if (query !== undefined) {
+    try {
+      const snapshot = await query.readSession(sessionId as SessionId)
+      return foldMirror(snapshot.session, snapshot.events)
+    } catch (error) {
+      logger?.warn(
+        `subagent-antigravity-acp: sessionQuery mirror lookup failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+
+  // Raw persistence fallback (when no sessionQuery engine is composed).
+  if (query === undefined && persistence !== undefined) {
     try {
       const snapshots = await persistence.list()
       const snap = snapshots.find(s => s.header.id === sessionId)
