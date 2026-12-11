@@ -1191,6 +1191,16 @@ function DelegationFooterButton(props: Record<string, unknown>) {
             onClick: () => setOpen(false),
           }, t('delegationsClose')),
         ),
+        // TEMP DIAGNOSTIC: surface the cold-read state at the TOP of the
+        // window so it is always visible, never clipped below the fold.
+        diag !== null
+          ? h('details', { open: true, style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary)', marginBottom: 8 } },
+              h('summary', { style: { cursor: 'pointer' } }, 'diagnostics'),
+              h('pre', { style: { whiteSpace: 'pre-wrap', wordBreak: 'break-all', marginTop: 6, maxHeight: '40vh', overflowY: 'auto' } },
+                JSON.stringify(diag, null, 2),
+              ),
+            )
+          : null,
         state.status === 'loading' ? h('p', { style: mutedStyle }, t('mirrorsLoading'))
           : state.status === 'error' ? h('p', { style: errorStyle }, state.error ?? t('loadError'))
             : state.runs.length === 0 ? h('p', { style: mutedStyle }, t('delegationsEmpty'))
@@ -1224,16 +1234,6 @@ function DelegationFooterButton(props: Record<string, unknown>) {
                   h('span', { style: mirrorStatusStyle(run.status) }, statusLabel(run.status)),
                 )),
               ),
-        // TEMP DIAGNOSTIC: surface the cold-read state so an empty panel can
-        // be told apart from a broken reader. Remove once the bug is found.
-        diag !== null
-          ? h('details', { style: { marginTop: 12, fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' } },
-              h('summary', { style: { cursor: 'pointer' } }, 'diagnostics'),
-              h('pre', { style: { whiteSpace: 'pre-wrap', wordBreak: 'break-all', marginTop: 6 } },
-                JSON.stringify(diag, null, 2),
-              ),
-            )
-          : null,
         h('div', { style: { display: 'flex', justifyContent: 'flex-end', paddingTop: 4 } },
           h('button', {
             type: 'button',
