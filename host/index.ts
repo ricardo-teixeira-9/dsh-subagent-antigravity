@@ -263,7 +263,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
               quotaGate: this.quotaGate,
               approval: ctx.get('approval') as AcpProviderDeps['approval'],
               sessions: ctx.sessions,
-              sessionPersistence: ctx.sessionPersistence,
+              sessionPersistence: ctx.get('sessionPersistence') as SessionPersistence | undefined,
               logger: ctx.logger('subagent-antigravity-acp'),
               spawnAcpProcess: (opts) => {
                 const child = spawn(opts.executable, opts.args, {
