@@ -415,7 +415,7 @@ function foldMirror(header: SessionHeader, events: readonly SessionEvent[]): Mir
         if (typeof message?.source?.model === 'string') model = message.source.model
         const text = answerText(message?.content)
         if (text !== undefined && text !== '') {
-          steps.push({ kind: 'answer', text: truncate(text), index: index++ })
+          steps.push({ kind: 'answer', text, index: index++ })
         }
         break
       }

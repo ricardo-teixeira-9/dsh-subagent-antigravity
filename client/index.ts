@@ -1099,6 +1099,7 @@ function DelegationFooterButton(props: Record<string, unknown>) {
   const [state, setState] = React.useState<{ status: 'loading' | 'ready' | 'error'; runs: MirrorRun[]; error?: string }>({ status: 'loading', runs: [] })
   const [diag, setDiag] = React.useState<Record<string, unknown> | null>(null)
   const [expandedId, setExpandedId] = React.useState<string | null>(null)
+  const [expandedSteps, setExpandedSteps] = React.useState<Set<number>>(new Set())
 
   // The footer slot is {kind:'list', scope:'session'} so the renderer passes
   // sessionId as a prop. We use it to scope the delegation list.
@@ -1233,13 +1234,30 @@ function DelegationFooterButton(props: Record<string, unknown>) {
                   expandedId === run.sessionId
                     ? h('div', { style: mirrorStepsStyle },
                         run.steps.length === 0 ? h('p', { style: mutedStyle }, '—')
-                          : run.steps.map(step => h('div', { key: step.index, style: mirrorStepStyle },
-                            h('span', { style: mirrorStepKindStyle }, stepLabel(step.kind)),
-                            step.name !== undefined ? h('span', { style: mirrorStepNameStyle }, step.name) : null,
-                            step.text !== undefined ? h('span', {
-                              style: step.isError === true ? mirrorStepErrorTextStyle : mirrorStepTextStyle,
-                            }, step.text) : null,
-                          )),
+                          : run.steps.map(step => {
+                            const isLong = (step.text?.length ?? 0) > 300
+                            const isExpanded = expandedSteps.has(step.index)
+                            const displayText = isLong && !isExpanded
+                              ? step.text!.slice(0, 300) + '…'
+                              : step.text
+                            return h('div', { key: step.index, style: mirrorStepStyle },
+                              h('span', { style: mirrorStepKindStyle }, stepLabel(step.kind)),
+                              step.name !== undefined ? h('span', { style: mirrorStepNameStyle }, step.name) : null,
+                              displayText !== undefined ? h('span', {
+                                style: step.isError === true ? mirrorStepErrorTextStyle : mirrorStepTextStyle,
+                              }, displayText) : null,
+                              isLong ? h('button', {
+                                type: 'button',
+                                style: { ...buttonStyle, padding: '2px 6px', fontSize: 11, marginLeft: 6, flexShrink: 0 },
+                                onClick: () => {
+                                  const next = new Set(expandedSteps)
+                                  if (isExpanded) next.delete(step.index)
+                                  else next.add(step.index)
+                                  setExpandedSteps(next)
+                                },
+                              }, isExpanded ? 'collapse' : 'expand') : null,
+                            )
+                          }),
                       )
                     : null,
                   h('span', { style: mirrorStatusStyle(run.status) }, statusLabel(run.status)),
