@@ -64,8 +64,9 @@ export interface AcpProviderDeps {
    * `request({agent, toolName, reason, displayReason, signal})` resolves to a
    * closed outcome vocabulary. When the channel is missing or the ask fails,
    * `'ask'` degrades to fail-closed (deny), matching the quota gate.
+   * Read live at delegation time so a settings edit takes effect immediately.
    */
-  approval?: {
+  readonly approval?: () => {
     request(ask: {
       agent: object
       toolName: string
@@ -123,8 +124,9 @@ export interface AcpProviderConfig {
    * - `'auto-deny'`: reject every tool permission automatically.
    * - `'ask'`: raise a DSH approval card for each prompt (fail-closed when
    *   no approval channel is available, matching the quota gate).
+   * Read live at delegation time so a settings edit takes effect immediately.
    */
-  readonly permissionMode: 'auto-allow' | 'auto-deny' | 'ask'
+  readonly permissionMode: () => 'auto-allow' | 'auto-deny' | 'ask'
 }
 
 // ─── Provider ────────────────────────────────────────────────────────────────
@@ -246,9 +248,10 @@ export class AcpAntigravityProvider implements SubagentProvider {
       options: Array<{ optionId: string; name: string; kind?: string }>
     }): Promise<{ optionId: string } | null> => {
       const allowOption = req.options.find(o => o.kind?.startsWith('allow') || o.optionId === 'allow')
-      if (this.config.permissionMode === 'auto-deny') return null
-      if (this.config.permissionMode === 'ask') {
-        const approval = this.deps.approval
+      const mode = this.config.permissionMode()
+      if (mode === 'auto-deny') return null
+      if (mode === 'ask') {
+        const approval = this.deps.approval?.()
         if (approval === undefined) return null // fail closed: no channel
         const toolLabel = req.toolCall.name ?? req.toolCall.title ?? 'unknown tool'
         let outcome: 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'

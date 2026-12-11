@@ -18,13 +18,16 @@ import { RemoteError, Remote, TypertRemoteService } from '@deepseek-ai/dsh-typer
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import type { SessionStore } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
-import { AntigravityProvider, type ProviderConfig } from './provider.ts'
+import { AntigravityProvider, type ProviderConfig, type ProviderDeps } from './provider.ts'
 import { AcpAntigravityProvider, type AcpProviderConfig, type AcpProviderDeps } from './acp-provider.ts'
 import { AcpClient } from './acp-client.ts'
 import { ModelCatalog } from './models.ts'
 import { QuotaGate, type QuotaGateConfig, type QuotaStatus } from './quota.ts'
 import { useCaseDomain } from './domain.ts'
+import { listMirrorRuns, readMirrorRun, type MirrorRun, type MirrorStep } from './mirror-reader.ts'
 import { EFFORT_LEVELS, AGY_MODES, type AgyModelFamily, type UseCase, type UseCaseInput, type UseCaseUpdate } from './types.ts'
+import type { SubagentProvider, SubagentRun, ResolvedSubagentStartRequest } from '@deepseek-ai/dsh-subagent'
+import { NO_START_CAPABILITIES } from '@deepseek-ai/dsh-subagent'
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
@@ -99,7 +102,7 @@ function invalid(message: string): RemoteError<'antigravity-use-cases/input-inva
 const SETTINGS_ENTRY_ID = 'subagent-antigravity'
 
 function notFound(id: string): RemoteError<'antigravity-use-cases/not-found'> {
-  return new RemoteError('antigravity-use-cases/not-found', `use case ${JSON.stringify(id)} was not found`, {})
+  return new RemoteError('antigravity-use-cases/not-found', `${JSON.stringify(id)} was not found`, {})
 }
 
 function normalizeKeywords(keywords: readonly string[] | undefined): string[] {
@@ -120,10 +123,48 @@ function validateMode(mode: string): void {
 }
 
 /**
+ * A delegating subagent provider that reads the transport config at each
+ * delegation and dispatches to the headless or ACP provider accordingly.
+ *
+ * This fixes the stale-snapshot bug: the old code registered ONE provider at
+ * startup (based on the config value at that instant), so toggling the
+ * transport via the panel or settings service updated the volatile config but
+ * left the registered provider unchanged until a full reload. The badge then
+ * lied (it reported the config, not the registered provider).
+ *
+ * The delegating wrapper is registered once; every `start()` reads
+ * `config.transport.get()` live, so a toggle takes effect on the very next
+ * delegation without a reload. The same pattern applies to `permissionMode`
+ * and `approval` (passed as live getters).
+ */
+class DelegatingProvider implements SubagentProvider {
+  readonly name: string
+  readonly capabilities = NO_START_CAPABILITIES
+  readonly inheritsParentContext = false
+
+  private headless: AntigravityProvider
+  private acp: AcpAntigravityProvider
+  private transport: () => string
+
+  constructor(headless: AntigravityProvider, acp: AcpAntigravityProvider, transport: () => string) {
+    this.headless = headless
+    this.acp = acp
+    this.transport = transport
+    this.name = 'subagent-antigravity'
+  }
+
+  async start(request: ResolvedSubagentStartRequest): Promise<SubagentRun> {
+    const mode = this.transport()
+    if (mode === 'acp') return this.acp.start(request)
+    return this.headless.start(request)
+  }
+}
+
+/**
  * Host service for the Antigravity use-case catalog and delegation provider.
  */
 export class AntigravityUseCasesService extends TypertRemoteService {
-  static inject = ['subagents', 'subprocess', 'storageDomain', 'sessions']
+  static inject = ['subagents', 'subprocess', 'storageDomain', 'sessions', 'sessionPersistence']
 
   static Config: z<{
     providerName?: string; command?: string; mode?: string; model?: string; effort?: string
@@ -141,7 +182,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
     printTimeoutMs: z.number().default(3_600_000),
     maxOutputBytes: z.number().default(16 * 1024 * 1024),
     graceMs: z.number().default(5_000),
-    transport: z.string().default('headless').volatile(),
+    transport: z.string().pattern(/^(headless|acp)$/).default('headless').volatile(),
     // How the ACP transport answers the agent's session/request_permission
     // prompts: auto-allow (default), auto-deny, or ask (raises a DSH approval
     // card per prompt; fails closed when no approval channel is available).
@@ -187,6 +228,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
           cwd: homedir(),
           stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 * 1024 }, stderr: { maxBytes: 64 * 1024 } },
           graceMs: 5_000,
+          signal: AbortSignal.timeout(15_000),
         })
         const outcome = await handle.done
         if (outcome.exitCode !== 0) {
@@ -215,6 +257,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
             cwd: homedir(),
             stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 * 1024 }, stderr: { maxBytes: 64 * 1024 } },
             graceMs: 5_000,
+            signal: AbortSignal.timeout(15_000),
           })
           const outcome = await handle.done
           if (outcome.exitCode !== 0) {
@@ -240,62 +283,61 @@ export class AntigravityUseCasesService extends TypertRemoteService {
         if (disposed) return
 
         const useCases = () => [...domain.table('use_cases').entries()].map(([, value]) => value)
-        const transport = config.transport.get()
 
-        if (transport === 'acp') {
-          // ACP transport: persistent bidirectional JSON-RPC via `agy acp --stdio`
-          const acpConfig: AcpProviderConfig = {
-            providerName: config.providerName,
-            command: config.command,
-            mode: config.mode,
-            model: config.model,
-            effort: config.effort,
-            extraArgs: config.extraArgs,
-            printTimeoutMs: config.printTimeoutMs,
-            maxOutputBytes: config.maxOutputBytes,
-            graceMs: config.graceMs,
-            permissionMode: config.permissionMode.get() as AcpProviderConfig['permissionMode'],
-          }
-          this.providerDisposal = ctx.subagents.registerProvider(new AcpAntigravityProvider(
-            {
-              resolveExecutable: (command, env, signal) => ctx.subprocess.resolveExecutable(command, env, signal),
-              useCases,
-              quotaGate: this.quotaGate,
-              approval: ctx.get('approval') as AcpProviderDeps['approval'],
-              sessions: ctx.sessions,
-              sessionPersistence: ctx.get('sessionPersistence') as SessionPersistence | undefined,
-              logger: ctx.logger('subagent-antigravity-acp'),
-              spawnAcpProcess: (opts) => {
-                const child = spawn(opts.executable, opts.args, {
-                  cwd: opts.cwd,
-                  stdio: ['pipe', 'pipe', 'pipe'],
-                  env: { ...process.env, ...opts.env },
-                  signal: opts.signal,
-                })
-                const client = new AcpClient({
-                  stdin: child.stdin!,
-                  stdout: child.stdout!,
-                  stderr: child.stderr!,
-                  requestTimeoutMs: acpConfig.printTimeoutMs || 30_000,
-                  graceMs: acpConfig.graceMs,
-                })
-                child.on('exit', () => { /* client handles cleanup */ })
-                return { process: child, client }
-              },
-            },
-            acpConfig,
-          ))
-        } else {
-          // Headless transport (default): one-shot `agy -p` with collected stdout
-          this.providerDisposal = ctx.subagents.registerProvider(new AntigravityProvider(
-            {
-              subprocess: ctx.subprocess,
-              useCases,
-              quotaGate: this.quotaGate,
-            },
-            this.providerConfig,
-          ))
+        // Build both providers once; the delegating wrapper reads the live
+        // transport config at each delegation, so toggling the mode via the
+        // panel or settings takes effect on the very next call without a reload.
+        const acpConfig: AcpProviderConfig = {
+          providerName: config.providerName,
+          command: config.command,
+          mode: config.mode,
+          model: config.model,
+          effort: config.effort,
+          extraArgs: config.extraArgs,
+          printTimeoutMs: config.printTimeoutMs,
+          maxOutputBytes: config.maxOutputBytes,
+          graceMs: config.graceMs,
+          permissionMode: () => config.permissionMode.get() as unknown as ReturnType<NonNullable<AcpProviderConfig['permissionMode']>>,
         }
+        const headlessProvider = new AntigravityProvider(
+          { subprocess: ctx.subprocess, useCases, quotaGate: this.quotaGate },
+          this.providerConfig,
+        )
+        const acpProvider = new AcpAntigravityProvider(
+          {
+            resolveExecutable: (command, env, signal) => ctx.subprocess.resolveExecutable(command, env, signal),
+            useCases,
+            quotaGate: this.quotaGate,
+            approval: () => ctx.get('approval') as NonNullable<AcpProviderDeps['approval']> extends () => infer T ? T : never,
+            sessions: ctx.sessions,
+            sessionPersistence: ctx.get('sessionPersistence') as SessionPersistence | undefined,
+            logger: ctx.logger('subagent-antigravity-acp'),
+            spawnAcpProcess: (opts) => {
+              const child = spawn(opts.executable, opts.args, {
+                cwd: opts.cwd,
+                stdio: ['pipe', 'pipe', 'pipe'],
+                env: opts.env,
+                signal: opts.signal,
+              })
+              const client = new AcpClient({
+                stdin: child.stdin!,
+                stdout: child.stdout!,
+                stderr: child.stderr!,
+                requestTimeoutMs: acpConfig.printTimeoutMs || 30_000,
+                graceMs: acpConfig.graceMs,
+              })
+              child.on('exit', () => { /* client handles cleanup */ })
+              return { process: child, client }
+            },
+          },
+          acpConfig,
+        )
+        const delegating = new DelegatingProvider(
+          headlessProvider,
+          acpProvider,
+          () => config.transport.get(),
+        )
+        this.providerDisposal = ctx.subagents.registerProvider(delegating)
       }).catch(() => { /* domain open failure surfaces via Service.init */ })
       return () => { disposed = true; this.providerDisposal?.() }
     }, 'antigravity-use-cases: provider registration')
@@ -351,6 +393,47 @@ export class AntigravityUseCasesService extends TypertRemoteService {
   @Remote('transport')
   async transport(): Promise<{ mode: string }> {
     return { mode: this.transportMode() }
+  }
+
+  /** Switch the transport mode (headless or acp). */
+  @Remote('setTransport')
+  async setTransport(input: { mode: 'headless' | 'acp'; expectedRevision?: number }): Promise<{ ok: true; revision: number } | { ok: false; error: string }> {
+    if (input.mode !== 'headless' && input.mode !== 'acp') {
+      return { ok: false, error: 'transport mode must be "headless" or "acp"' }
+    }
+    const settings = this.ctx.get('settings') as
+      | { update(ns: string, patch: Record<string, unknown>, expected?: number): Promise<unknown>; describe(): { ns: string; revision: number }[] }
+      | undefined
+    if (settings === undefined) {
+      return { ok: false, error: 'the settings service is not composed; the transport mode cannot be saved' }
+    }
+    try {
+      await settings.update(SETTINGS_ENTRY_ID, { transport: input.mode }, input.expectedRevision)
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+    const row = settings.describe().find(candidate => candidate.ns === SETTINGS_ENTRY_ID)
+    return { ok: true, revision: row?.revision ?? 0 }
+  }
+
+  /** List the ACP mirror runs (delegation transcripts) for the panel. */
+  @Remote('mirrors')
+  async mirrors(): Promise<readonly MirrorRun[]> {
+    return listMirrorRuns(this.ctx.sessions, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, this.ctx.logger?.('subagent-antigravity-acp'))
+  }
+
+  /** List ACP mirror runs delegated from one parent session (footer window). */
+  @Remote('mirrorsForSession')
+  async mirrorsForSession(parentSessionId: string): Promise<readonly MirrorRun[]> {
+    return listMirrorRuns(this.ctx.sessions, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, this.ctx.logger?.('subagent-antigravity-acp'), parentSessionId)
+  }
+
+  /** Read one ACP mirror run's folded steps by session id. */
+  @Remote('mirrorSteps')
+  async mirrorSteps(sessionId: string): Promise<readonly MirrorStep[]> {
+    const run = await readMirrorRun(this.ctx.sessions, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, sessionId, this.ctx.logger?.('subagent-antigravity-acp'))
+    if (run === undefined) throw notFound(sessionId)
+    return run.steps
   }
 
   /**

@@ -32,6 +32,7 @@ const hostExternals = [
   '@deepseek-ai/dsh-subagent',
   '@deepseek-ai/dsh-session',
   '@deepseek-ai/dsh-session-persistence',
+  '@deepseek-ai/dsh-session-query',
   '@deepseek-ai/dsh-subprocess',
   '@deepseek-ai/schemastery',
   '@deepseek-ai/dsh-storage-domain',

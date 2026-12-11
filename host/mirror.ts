@@ -38,6 +38,11 @@ interface MirrorTurn {
   readonly handle?: SessionHandle
   /** Number of events already persisted to the handle. */
   storedCount: number
+  /** Per-turn persistence serialization chain: every persistSuffix call is
+   *  chained onto the previous one so snapshot + append + storedCount advance
+   *  run strictly serially (fixes the overlapping-append race that dropped
+   *  events and leaked the write handle on close). */
+  persistChain: Promise<void>
   /** Contiguous logical turn counter (ACP emits one turn per delegation). */
   turn: number
   /** Current step within the turn; ACP emits a single step per turn. */
@@ -105,7 +110,11 @@ export class SessionMirror {
         meta: {
           cwd: opts.cwd,
           parentSession: opts.parentSessionId,
-          origin: 'subagent',
+          // origin:'subagent' makes the subagents tab list the mirror as a
+          // child of the delegating session. The catalog rows for children
+          // with a non-continuable mode are read-only ('external'), which is
+          // the desired behavior: inspect via the plugin's delegation window.
+          origin: 'subagent' as const,
         },
       })
     } catch (err) {
@@ -134,6 +143,7 @@ export class SessionMirror {
       session,
       ...(handle === undefined ? {} : { handle }),
       storedCount: 0,
+      persistChain: Promise.resolve(),
       turn: 0,
       step: 0,
       openToolCalls: new Map(),
@@ -184,7 +194,8 @@ export class SessionMirror {
     if (turn === undefined || turn.closed) return
     try {
       this.foldUpdate(turn, update)
-      // Best-effort persist the new suffix (fire-and-forget; errors logged).
+      // Persist the new suffix (fire-and-forget; errors logged). The per-turn
+      // chain inside persistSuffix serializes concurrent calls.
       void this.persistSuffix(turn).catch((err: unknown) => {
         this.logger.warn(
           `subagent-antigravity-acp: mirror persist failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
@@ -250,10 +261,15 @@ export class SessionMirror {
       session.append('step/end', { turn: turn.turn, step: turn.step })
       session.append('turn/end', { turn: turn.turn, reason: toTurnEndReason(outcome) })
 
-      // Persist the final suffix and close the durable handle.
-      await this.persistSuffix(turn)
-      if (turn.handle !== undefined) {
-        await turn.handle.close()
+      // Persist the final suffix and close the durable handle. The handle
+      // close runs in a finally so a persist failure cannot leak the write
+      // lock (the previous catch-skip path left the handle open forever).
+      try {
+        await this.persistSuffix(turn)
+      } finally {
+        if (turn.handle !== undefined) {
+          await turn.handle.close()
+        }
       }
     } catch (err) {
       this.logger.warn(
@@ -267,14 +283,28 @@ export class SessionMirror {
   /**
    * Append the unsaved event suffix to the durable persistence handle.
    * Mirrors the agent-loop's `appendUnstoredSuffix` pattern.
+   *
+   * Serialized through a per-turn promise chain: concurrent callers (an
+   * update overlapping another update, or close overlapping an update) chain
+   * onto the previous append so snapshot + append + storedCount advance run
+   * strictly in order. Without this, two overlapping calls snapshot the same
+   * seq range, the second append trips `assertContiguous` ("append seq
+   * mismatch"), events are dropped, and a close-raced failure skips the
+   * handle close and leaks the write lock.
    */
-  private async persistSuffix(turn: MirrorTurn): Promise<void> {
-    if (turn.handle === undefined) return
-    const suffix = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount))
-    if (suffix.length > 0) {
-      await turn.handle.append(suffix)
-      turn.storedCount += suffix.length
-    }
+  private persistSuffix(turn: MirrorTurn): Promise<void> {
+    const next = turn.persistChain.then(async () => {
+      if (turn.handle === undefined) return
+      const suffix = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount))
+      if (suffix.length > 0) {
+        await turn.handle.append(suffix)
+        turn.storedCount += suffix.length
+      }
+    })
+    // Keep the chain alive even on failure so later calls still run; the
+    // caller's own catch logs the error.
+    turn.persistChain = next.catch(() => { /* error surfaced by caller */ })
+    return next
   }
 
   private foldUpdate(turn: MirrorTurn, update: AcpSessionUpdate): void {

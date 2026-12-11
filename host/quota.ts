@@ -65,7 +65,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function parseQuotaReport(stdout: string): readonly QuotaGroup[] {
   const text = String(stdout ?? '').trim()
   if (text === '') throw new Error('agy usage produced no output')
-  const start = text.search(/[{[]/)
+  // Only accept a JSON object envelope: searching for `[` would match
+  // bracketed log prefixes (e.g. "[warn] ... { ... }") and fail the parse.
+  const start = text.indexOf('{')
   if (start < 0) throw new Error('agy usage produced no JSON envelope')
   let envelope: unknown
   try {
@@ -121,7 +123,11 @@ export function quotaUsages(groups: readonly QuotaGroup[]): readonly QuotaUsage[
         bucket: bucket.name,
         bucketId: bucket.id,
         window: bucket.window,
-        usedPercent: (1 - bucket.remainingFraction) * 100,
+        // Normalize to 4 decimal places to absorb IEEE-754 representation
+        // error: (1 - 0.8) * 100 yields 19.999999999999996 in binary64,
+        // which would miss an inclusive 20% threshold. Rounding to 1e-4
+        // precision keeps the comparison exact for all two-decimal inputs.
+        usedPercent: Math.round((1 - bucket.remainingFraction) * 1e6) / 1e4,
         resetTime: bucket.resetTime,
       })
     }
@@ -151,6 +157,11 @@ export function formatPercent(value: number): string {
 /** Human description of one usage: `Group · Bucket (X% used)`. */
 export function describeUsage(usage: QuotaUsage): string {
   return `${usage.group} · ${usage.bucket} (${formatPercent(usage.usedPercent)} used)`
+}
+
+/** Collapse all whitespace runs into single spaces (audit-reason hygiene). */
+export function collapseWhitespace(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
 }
 
 /** The approval seam's closed outcome vocabulary (structural mirror). */
@@ -293,27 +304,45 @@ export class QuotaGate {
    */
   async ensure(request: QuotaGateRequest): Promise<void> {
     if (!this.config.enabled()) return
+    // Check cancellation before any work: an already-aborted delegation must
+    // not spawn a probe process.
+    request.signal.throwIfAborted()
     let groups: readonly QuotaGroup[]
     try {
-      groups = await this.probe()
-    } catch {
+      // Race the probe against the delegation signal so a cancelled start
+      // unblocks immediately without aborting the shared probe for callers
+      // still waiting on the same in-flight run.
+      groups = await Promise.race([
+        this.probe(),
+        new Promise<never>((_, reject) => {
+          if (request.signal.aborted) { reject(request.signal.reason); return }
+          request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true })
+        }),
+      ])
+    } catch (error) {
       // The probe itself failed: let the delegation start; `agy` reports
       // any real quota or authentication problem through its own envelope.
+      // But an aborted signal must surface as a cancellation, not a fail-open.
+      request.signal.throwIfAborted()
+      void error
       return
     }
     request.signal.throwIfAborted()
-    const breach = quotaBreach(quotaUsages(groups), this.config.thresholdPercent())
+    // Read the threshold once: an intervening settings edit must not make the
+    // evaluated threshold and the displayed threshold diverge (TOCTOU).
+    const thresholdPercent = this.config.thresholdPercent()
+    const breach = quotaBreach(quotaUsages(groups), thresholdPercent)
     if (breach === undefined) return
     const approval = this.getApproval()
     if (approval === undefined) {
       throw new QuotaGateError(
-        `Antigravity quota gate: ${describeUsage(breach)} is at or above the ${String(this.config.thresholdPercent())}% threshold, `
+        `Antigravity quota gate: ${describeUsage(breach)} is at or above the ${String(thresholdPercent)}% threshold, `
         + 'but no approval service is composed to ask the user; the delegation was not started (fail-closed).',
         'unavailable',
       )
     }
-    const taskLabel = request.label ?? request.prompt.slice(0, 80)
-    const threshold = String(this.config.thresholdPercent())
+    const taskLabel = collapseWhitespace(request.label ?? request.prompt.slice(0, 80))
+    const threshold = String(thresholdPercent)
     let outcome: QuotaApprovalOutcome
     try {
       outcome = await approval.request({

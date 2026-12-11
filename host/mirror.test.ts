@@ -94,7 +94,7 @@ function findEvent(session: Session, type: string): SessionEvent | undefined {
 }
 
 describe('SessionMirror', () => {
-  it('creates a subagent-origin session linked to its parent', async () => {
+  it('creates a session linked to its parent with origin subagent', async () => {
     const store = new FakeSessionStore()
     const mirror = new SessionMirror(store as unknown as SessionStore, fakeLogger)
     const ok = await mirror.open('run-1', {
@@ -106,6 +106,7 @@ describe('SessionMirror', () => {
     })
     assert.equal(ok, true)
     const header = store.get('run-1' as unknown as SessionId)?.header
+    // origin:'subagent' makes the subagents tab list the mirror as a child.
     assert.equal(header?.origin, 'subagent')
     assert.equal(header?.parentSession, PARENT)
     assert.equal(header?.cwd, '/tmp/child')

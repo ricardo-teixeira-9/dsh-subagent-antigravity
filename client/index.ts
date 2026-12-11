@@ -106,6 +106,8 @@ interface UseCaseUpdate { id: string; name?: string; description?: string; keywo
 interface QuotaBucket { id: string; name: string; window: string; remainingFraction: number | null; resetTime: string | null }
 interface QuotaGroup { name: string; buckets: QuotaBucket[] }
 interface QuotaStatus { enabled: boolean; thresholdPercent: number; checkedAt: number | null; groups: QuotaGroup[]; error: string | null }
+interface MirrorStep { kind: 'prompt' | 'tool' | 'result' | 'answer' | 'outcome'; name?: string; text?: string; isError?: boolean; index: number }
+interface MirrorRun { sessionId: string; parentSessionId?: string; label?: string; model?: string; createdAt: number; status: string; steps: MirrorStep[] }
 
 const AGY_MODES = ['accept-edits', 'auto', 'plan'] as const
 
@@ -237,6 +239,66 @@ const strictSetQuotaConfigResult = () => ({
   jsonSchema: { type: 'object' as const, additionalProperties: true },
 })
 
+const setTransportInputSchema = () => z.object({
+  mode: z.union([z.literal('headless'), z.literal('acp')]),
+  expectedRevision: z.number().optional(),
+})
+
+const strictSetTransportInput = () => ({
+  mode: 'strict' as const,
+  typeSymbol: `${PACKAGE}#SetTransportInput`,
+  create: setTransportInputSchema,
+  jsonSchema: { type: 'object' as const, additionalProperties: true },
+})
+
+const setTransportResultSchema = () => z.union([
+  z.object({ ok: z.literal(true), revision: z.number() }),
+  z.object({ ok: z.literal(false), error: z.string() }),
+])
+
+const strictSetTransportResult = () => ({
+  mode: 'strict' as const,
+  typeSymbol: `${PACKAGE}#SetTransportResult`,
+  create: setTransportResultSchema,
+  jsonSchema: { type: 'object' as const, additionalProperties: true },
+})
+
+// ---------------------------------------------------------------------------
+// Mirror runs (ACP delegation transcripts)
+// ---------------------------------------------------------------------------
+
+const mirrorStepSchema = () => z.object({
+  kind: z.enum(['prompt', 'tool', 'result', 'answer', 'outcome']),
+  name: z.string().optional(),
+  text: z.string().optional(),
+  isError: z.boolean().optional(),
+  index: z.number(),
+})
+
+const mirrorRunSchema = () => z.object({
+  sessionId: z.string(),
+  parentSessionId: z.string().optional(),
+  label: z.string().optional(),
+  model: z.string().optional(),
+  createdAt: z.number(),
+  status: z.string(),
+  steps: z.array(mirrorStepSchema()),
+})
+
+const strictMirrorRunList = () => ({
+  mode: 'strict' as const,
+  typeSymbol: `${PACKAGE}#MirrorRunList`,
+  create: () => z.array(mirrorRunSchema()),
+  jsonSchema: { type: 'array' as const, items: { type: 'object' as const, additionalProperties: true } },
+})
+
+const strictMirrorStepList = () => ({
+  mode: 'strict' as const,
+  typeSymbol: `${PACKAGE}#MirrorStepList`,
+  create: () => z.array(mirrorStepSchema()),
+  jsonSchema: { type: 'array' as const, items: { type: 'object' as const, additionalProperties: true } },
+})
+
 const setQuotaConfigInputSchema = () => z.object({
   enabled: z.boolean().optional(),
   thresholdPercent: z.number().optional(),
@@ -296,12 +358,40 @@ const CONTRIBUTION = createTypertRemoteInfo({
       parameters: [],
       result: { mode: 'strict', typeSymbol: `${PACKAGE}#TransportStatus`, create: () => z.object({ mode: z.string() }), jsonSchema: { type: 'object' as const, additionalProperties: true } },
     },
+    'antigravityUseCases/mirrors': {
+      service: SERVICE,
+      description: 'List the ACP mirror runs (delegation transcripts) for the panel.',
+      invocation: { kind: 'direct' },
+      parameters: [],
+      result: strictMirrorRunList(),
+    },
+    'antigravityUseCases/mirrorsForSession': {
+      service: SERVICE,
+      description: 'List the ACP mirror runs delegated from one parent session.',
+      invocation: { kind: 'direct' },
+      parameters: [param('parentSessionId', strictString())],
+      result: strictMirrorRunList(),
+    },
+    'antigravityUseCases/mirrorSteps': {
+      service: SERVICE,
+      description: 'Read one ACP mirror run folded steps by session id.',
+      invocation: { kind: 'direct' },
+      parameters: [param('sessionId', strictString())],
+      result: strictMirrorStepList(),
+    },
     'antigravityUseCases/setQuotaConfig': {
       service: SERVICE,
       description: 'Persist the quota-gate settings (enable, threshold, cache TTL) from the panel quota box.',
       invocation: { kind: 'direct' },
       parameters: [param('input', strictSetQuotaConfigInput())],
       result: strictSetQuotaConfigResult(),
+    },
+    'antigravityUseCases/setTransport': {
+      service: SERVICE,
+      description: 'Switch the transport mode (headless or acp) from the panel.',
+      invocation: { kind: 'direct' },
+      parameters: [param('input', strictSetTransportInput())],
+      result: strictSetTransportResult(),
     },
     'antigravityUseCases/create': {
       service: SERVICE,
@@ -392,6 +482,27 @@ export function apply(ctx: ClientContext): void {
       configReadOnly: 'This document is read-only right now.',
       close: 'Close',
       acpActive: 'ACP transport active — sessions use bidirectional JSON-RPC',
+      headlessActive: 'Headless transport active — sessions use one-shot agy -p',
+      transportMode: 'Transport',
+      transportHeadless: 'Headless',
+      transportAcp: 'ACP',
+      transportSaving: 'Saving…',
+      transportSaved: 'Saved.',
+      mirrorsLoading: 'Loading delegations…',
+      mirrorStatusCompleted: 'completed',
+      mirrorStatusAborted: 'aborted',
+      mirrorStatusError: 'error',
+      mirrorStatusRunning: 'running',
+      mirrorStepPrompt: 'Prompt',
+      mirrorStepTool: 'Tool',
+      mirrorStepResult: 'Result',
+      mirrorStepAnswer: 'Answer',
+      mirrorStepOutcome: 'Outcome',
+      // Delegation footer button + floating window
+      delegations: 'Antigravity delegations',
+      delegationsEmpty: 'No ACP delegations for this session yet.',
+      delegationsRefresh: 'Refresh',
+      delegationsClose: 'Close',
     },
   }), 'antigravity-use-cases: dictionaries')
   const t = ctx.locale.bind(NS)
@@ -429,8 +540,10 @@ export function apply(ctx: ClientContext): void {
       models: () => call<AgyModelFamily[]>('models'),
       quota: () => call<QuotaStatus>('quota'),
       transport: () => call<{ mode: string }>('transport'),
-    setQuotaConfig: (input: { enabled?: boolean; thresholdPercent?: number; cacheTtlMs?: number; expectedRevision?: number }) =>
-      call<{ ok: true; revision: number } | { ok: false; error: string }>('setQuotaConfig', input),
+      setQuotaConfig: (input: { enabled?: boolean; thresholdPercent?: number; cacheTtlMs?: number; expectedRevision?: number }) =>
+        call<{ ok: true; revision: number } | { ok: false; error: string }>('setQuotaConfig', input),
+      setTransport: (input: { mode: 'headless' | 'acp'; expectedRevision?: number }) =>
+        call<{ ok: true; revision: number } | { ok: false; error: string }>('setTransport', input),
       create: (input: UseCaseInput) => call<UseCase>('create', input),
       update: (update: UseCaseUpdate) => call<UseCase>('update', update),
       delete: (id: string) => call<boolean>('delete', id),
@@ -455,6 +568,20 @@ export function apply(ctx: ClientContext): void {
     key: ROW_CONFIG_KEY,
     locale: NS,
   }, QuotaConfigEntry)), 'antigravity-use-cases: row config')
+
+  // Delegation footer button: registers in the subagent catalog dropdown's
+  // footer slot. The footer slot is {kind:'list', scope:'session'} so the
+  // renderer passes sessionId as a prop. Clicking opens a floating window
+  // listing this session's ACP delegations with expandable step cards.
+  ctx.effect(() => ctx.slots.inject('conversation.session.header.actions.subagent.footer', () => ctx.slots.register({
+    name: 'conversation.session.header.actions.subagent.footer',
+    id: 'antigravity-delegations',
+    order: 100,
+    locale: NS,
+    inject: () => ({
+      mirrorsForSession: (parentSessionId: string) => call<MirrorRun[]>('mirrorsForSession', parentSessionId),
+    }),
+  }, DelegationFooterButton)), 'antigravity-use-cases: delegation footer button')
 }
 
 interface RemoteHandle { [method: string]: (...args: unknown[]) => Promise<unknown> }
@@ -481,6 +608,7 @@ interface QuotaApi {
   quota(): Promise<{ ok: true; value: QuotaStatus } | { ok: false; error: string }>
   transport(): Promise<{ ok: true; value: { mode: string } } | { ok: false; error: string }>
   setQuotaConfig(input: { enabled?: boolean; thresholdPercent?: number; cacheTtlMs?: number; expectedRevision?: number }): Promise<{ ok: true; value: { ok: true; revision: number } | { ok: false; error: string } } | { ok: false; error: string }>
+  setTransport(input: { mode: 'headless' | 'acp'; expectedRevision?: number }): Promise<{ ok: true; value: { ok: true; revision: number } | { ok: false; error: string } } | { ok: false; error: string }>
 }
 
 function UseCasePanel(props: Record<string, unknown>) {
@@ -532,7 +660,8 @@ function UseCasePanel(props: Record<string, unknown>) {
       h('p', { style: subtitleStyle }, t('subtitle')),
       h('button', { type: 'button', style: buttonStyle, onClick: () => setEditing('new') }, t('add')),
     ),
-    transportMode === 'acp' ? h('div', { style: acpBadgeStyle }, t('acpActive')) : null,
+    transportMode === 'acp' ? h('div', { style: acpBadgeStyle }, t('acpActive')) : transportMode === 'headless' ? h('div', { style: headlessBadgeStyle }, t('headlessActive')) : null,
+    h(TransportToggle, { t, transportMode, api, onModeChange: setTransportMode }),
     state.status === 'ready' && state.error !== undefined ? h('p', { style: warningStyle }, t('modelsError'), ': ', state.error) : null,
     deleteError !== null ? h('p', { style: errorStyle }, t('deleteError'), ': ', deleteError) : null,
     quota !== null ? h(QuotaSummary, { t, quota, api }) : null,
@@ -665,6 +794,47 @@ function QuotaConfigPage(props: { t: (key: string) => string; form: ConfigPageFo
   )
 }
 
+function TransportToggle(props: { t: (key: string) => string; transportMode: string; api: QuotaApi; onModeChange: (mode: string) => void }) {
+  const { createElement: h } = React
+  const { t, transportMode, api, onModeChange } = props
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState<string | null>(null)
+  const [saved, setSaved] = React.useState(false)
+
+  const save = async (mode: 'headless' | 'acp') => {
+    if (mode === transportMode) return // already active: no redundant RPC
+    setBusy(true); setError(null); setSaved(false)
+    const result = await api.setTransport({ mode })
+    setBusy(false)
+    if (!result.ok) { setError(result.error); return }
+    if (!result.value.ok) { setError(result.value.error); return }
+    setSaved(true); onModeChange(mode)
+  }
+
+  return h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, fontSize: 13 } },
+    h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, t('transportMode')),
+    h('button', {
+      type: 'button',
+      style: transportMode === 'headless'
+        ? { ...buttonStyle, background: 'var(--dsw-alias-action-primary)', color: 'var(--dsw-alias-label-inverse, #fff)', borderColor: 'var(--dsw-alias-action-primary)' }
+        : buttonStyle,
+      disabled: busy,
+      onClick: () => void save('headless'),
+    }, t('transportHeadless')),
+    h('button', {
+      type: 'button',
+      style: transportMode === 'acp'
+        ? { ...buttonStyle, background: 'var(--dsw-alias-action-primary)', color: 'var(--dsw-alias-label-inverse, #fff)', borderColor: 'var(--dsw-alias-action-primary)' }
+        : buttonStyle,
+      disabled: busy,
+      onClick: () => void save('acp'),
+    }, t('transportAcp')),
+    busy ? h('span', { style: mutedStyle }, t('transportSaving')) : null,
+    error !== null ? h('span', { style: errorStyle }, error) : null,
+    saved && !busy ? h('span', { style: mutedStyle }, t('transportSaved')) : null,
+  )
+}
+
 function QuotaSummary(props: { t: (key: string) => string; quota: QuotaStatus; api: QuotaApi }) {
   const { createElement: h } = React
   const { t, quota, api } = props
@@ -703,7 +873,11 @@ function QuotaSummary(props: { t: (key: string) => string; quota: QuotaStatus; a
       rows.push({
         group: group.name,
         label: bucket.window === '' ? `${group.name} · ${bucket.name}` : `${group.name} · ${bucket.window}`,
-        usedPercent: (1 - bucket.remainingFraction) * 100,
+        // Normalize to 4 decimal places to absorb IEEE-754 representation
+        // error: (1 - 0.8) * 100 yields 19.999999999999996 in binary64,
+        // which would render 20% usage as 19.9% and miss an inclusive
+        // 20% threshold breach. Mirrors host/quota.ts quotaUsages().
+        usedPercent: Math.round((1 - bucket.remainingFraction) * 1e6) / 1e4,
         resetTime: bucket.resetTime,
       })
     }
@@ -835,7 +1009,7 @@ function UseCaseForm(props: {
   )
 }
 
-const panelStyle: CSSProperties = { display: 'flex', flexDirection: 'column', gap: 16, padding: 24, maxWidth: 860, margin: '0 auto', color: 'var(--dsw-alias-label-primary)' }
+const panelStyle: CSSProperties = { display: 'flex', flexDirection: 'column', gap: 16, padding: 24, maxWidth: 860, margin: '0 auto', color: 'var(--dsw-alias-label-primary)', overflowY: 'auto', height: '100%', boxSizing: 'border-box', maxHeight: 'calc(100vh - 48px)' }
 const headerStyle: CSSProperties = { display: 'flex', flexDirection: 'column', gap: 6 }
 const titleStyle: CSSProperties = { margin: 0, fontSize: 20, fontWeight: 600 }
 const subtitleStyle: CSSProperties = { margin: 0, fontSize: 13, color: 'var(--dsw-alias-label-secondary)' }
@@ -867,3 +1041,165 @@ const quotaEditStyle: CSSProperties = { display: 'flex', alignItems: 'center', g
 const inlineLabelStyle: CSSProperties = { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: 'var(--dsw-alias-label-secondary)' }
 const inlineInputStyle: CSSProperties = { width: 64, padding: '4px 6px', fontSize: 13, borderRadius: 6, border: '0.5px solid var(--dsw-alias-border-l3)', background: 'var(--dsw-alias-bg-base)', color: 'var(--dsw-alias-label-primary)' }
 const acpBadgeStyle: CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 6, padding: '4px 10px', borderRadius: 6, background: 'var(--dsw-alias-bg-tertiary, rgba(59,130,246,0.1))', color: 'var(--dsw-alias-label-secondary)', fontSize: 12, border: '0.5px solid var(--dsw-alias-border-l2, rgba(59,130,246,0.3))' }
+const headlessBadgeStyle: CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 6, padding: '4px 10px', borderRadius: 6, background: 'var(--dsw-alias-bg-tertiary, rgba(34,197,94,0.1))', color: 'var(--dsw-alias-label-secondary)', fontSize: 12, border: '0.5px solid var(--dsw-alias-border-l2, rgba(34,197,94,0.3))' }
+const mirrorCardStyle: CSSProperties = { border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: 8, overflow: 'hidden' }
+const mirrorHeaderStyle: CSSProperties = { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, width: '100%', padding: '10px 12px', border: 'none', background: 'var(--dsw-alias-bg-base)', color: 'var(--dsw-alias-label-primary)', cursor: 'pointer', textAlign: 'left' }
+const mirrorHeaderMainStyle: CSSProperties = { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }
+const mirrorTitleStyle: CSSProperties = { fontSize: 14, fontWeight: 600 }
+const mirrorStepsStyle: CSSProperties = { display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 12px 12px', borderTop: '0.5px solid var(--dsw-alias-border-l3)', background: 'var(--dsw-alias-bg-secondary, rgba(0,0,0,0.02))' }
+const mirrorStepStyle: CSSProperties = { display: 'flex', alignItems: 'baseline', gap: 8, fontSize: 13 }
+const mirrorStepKindStyle: CSSProperties = { flexShrink: 0, fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: 0.4, color: 'var(--dsw-alias-label-tertiary)', minWidth: 52 }
+const mirrorStepNameStyle: CSSProperties = { flexShrink: 0, fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' }
+const mirrorStepTextStyle: CSSProperties = { minWidth: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: 'var(--dsw-alias-label-secondary)' }
+const mirrorStepErrorTextStyle: CSSProperties = { ...mirrorStepTextStyle, color: 'var(--dsw-alias-state-error-primary)' }
+function mirrorStatusStyle(status: string): CSSProperties {
+  const base: CSSProperties = { flexShrink: 0, fontSize: 12, fontWeight: 600 }
+  switch (status) {
+    case 'completed': return { ...base, color: 'var(--dsw-alias-state-success-primary, #16a34a)' }
+    case 'aborted': return { ...base, color: 'var(--dsw-alias-state-warning-primary, #b45309)' }
+    case 'error': return { ...base, color: 'var(--dsw-alias-state-error-primary)' }
+    default: return { ...base, color: 'var(--dsw-alias-label-tertiary)' }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Delegation footer button + floating window (Route B)
+// ---------------------------------------------------------------------------
+
+/** The footer button rendered in the subagent catalog dropdown. */
+function DelegationFooterButton(props: Record<string, unknown>) {
+  const { createElement: h } = React
+  const t = (props.t as (key: string) => string) ?? ((key: string) => key)
+  const api = props as unknown as {
+    mirrorsForSession(parentSessionId: string): Promise<{ ok: true; value: MirrorRun[] } | { ok: false; error: string }>
+  }
+  const [open, setOpen] = React.useState(false)
+  const [state, setState] = React.useState<{ status: 'loading' | 'ready' | 'error'; runs: MirrorRun[]; error?: string }>({ status: 'loading', runs: [] })
+  const [expandedId, setExpandedId] = React.useState<string | null>(null)
+
+  // The footer slot is {kind:'list', scope:'session'} so the renderer passes
+  // sessionId as a prop. We use it to scope the delegation list.
+  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
+
+  // Stabilize the API reference: `props` is a new object on every parent
+  // re-render (streaming updates change the session header props), so a raw
+  // `[api]` dependency would re-fetch on every render while the modal is
+  // open. Memoize once per mount instead — the injected methods are stable.
+  const apiRef = React.useRef(api)
+  apiRef.current = api
+  const stableApi = apiRef.current
+
+  const refresh = React.useCallback(async () => {
+    if (!sessionId) { setState({ status: 'ready', runs: [] }); return }
+    const result = await stableApi.mirrorsForSession(sessionId)
+    if (!result.ok) { setState({ status: 'error', runs: [], error: result.error }); return }
+    setState({ status: 'ready', runs: result.value })
+  }, [stableApi, sessionId])
+
+  // Fetch only when the window opens; the explicit Refresh button drives
+  // subsequent reloads (no duplicate RPC on open, no re-fetch on re-render).
+  React.useEffect(() => { if (open) void refresh() }, [open, refresh])
+
+  // Escape closes the window (keyboard accessibility for the modal).
+  React.useEffect(() => {
+    if (!open) return
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setOpen(false) }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [open])
+
+  const statusLabel = (status: string): string => {
+    switch (status) {
+      case 'completed': return t('mirrorStatusCompleted')
+      case 'aborted': return t('mirrorStatusAborted')
+      case 'error': return t('mirrorStatusError')
+      default: return t('mirrorStatusRunning')
+    }
+  }
+  const stepLabel = (kind: MirrorStep['kind']): string => {
+    switch (kind) {
+      case 'prompt': return t('mirrorStepPrompt')
+      case 'tool': return t('mirrorStepTool')
+      case 'result': return t('mirrorStepResult')
+      case 'answer': return t('mirrorStepAnswer')
+      case 'outcome': return t('mirrorStepOutcome')
+    }
+  }
+
+  const footerEntryStyle: CSSProperties = {
+    display: 'flex', alignItems: 'center', gap: 8, width: '100%',
+    padding: '8px 12px', border: 'none', background: 'transparent',
+    color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer',
+    fontSize: 13, textAlign: 'left',
+  }
+
+  const windowStyle: CSSProperties = {
+    position: 'fixed', top: '50%', left: '50%', transform: 'translate(-50%, -50%)',
+    zIndex: 10000, width: 520, maxHeight: '70vh', overflowY: 'auto',
+    background: 'var(--dsw-alias-bg-base)', border: '0.5px solid var(--dsw-alias-border-l3)',
+    borderRadius: 12, boxShadow: '0 8px 32px rgba(0,0,0,0.25)',
+    display: 'flex', flexDirection: 'column', padding: 16, gap: 12,
+  }
+  const overlayStyle: CSSProperties = {
+    position: 'fixed', inset: 0, zIndex: 9999, background: 'rgba(0,0,0,0.3)',
+  }
+
+  return h(React.Fragment, null,
+    h('button', {
+      type: 'button',
+      style: footerEntryStyle,
+      onClick: () => { setOpen(true) },
+    }, t('delegations')),
+    open ? h(React.Fragment, null,
+      h('div', { style: overlayStyle, onClick: () => setOpen(false) }),
+      h('div', { style: windowStyle },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+          h('strong', { style: { fontSize: 15 } }, t('delegations')),
+          h('button', {
+            type: 'button',
+            style: { ...buttonStyle, padding: '3px 8px', fontSize: 12 },
+            onClick: () => setOpen(false),
+          }, t('delegationsClose')),
+        ),
+        state.status === 'loading' ? h('p', { style: mutedStyle }, t('mirrorsLoading'))
+          : state.status === 'error' ? h('p', { style: errorStyle }, state.error ?? t('loadError'))
+            : state.runs.length === 0 ? h('p', { style: mutedStyle }, t('delegationsEmpty'))
+              : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+                state.runs.map(run => h('div', { key: run.sessionId, style: mirrorCardStyle },
+                  h('button', {
+                    type: 'button',
+                    style: mirrorHeaderStyle,
+                    onClick: () => setExpandedId(expandedId === run.sessionId ? null : run.sessionId),
+                  },
+                    h('div', { style: mirrorHeaderMainStyle },
+                      h('strong', { style: mirrorTitleStyle }, run.label ?? run.sessionId.slice(0, 8)),
+                      h('div', { style: metaStyle },
+                        `${new Date(run.createdAt).toLocaleString()}`,
+                        run.model !== undefined ? ` · ${run.model}` : '',
+                      ),
+                    ),
+                    h('span', { style: mirrorStatusStyle(run.status) }, statusLabel(run.status)),
+                  ),
+                  expandedId === run.sessionId ? h('div', { style: mirrorStepsStyle },
+                    run.steps.length === 0 ? h('p', { style: mutedStyle }, '—')
+                      : run.steps.map(step => h('div', { key: step.index, style: mirrorStepStyle },
+                        h('span', { style: mirrorStepKindStyle }, stepLabel(step.kind)),
+                        step.name !== undefined ? h('span', { style: mirrorStepNameStyle }, step.name) : null,
+                        step.text !== undefined ? h('span', {
+                          style: step.isError === true ? mirrorStepErrorTextStyle : mirrorStepTextStyle,
+                        }, step.text) : null,
+                      )),
+                  ) : null,
+                )),
+              ),
+        h('div', { style: { display: 'flex', justifyContent: 'flex-end', paddingTop: 4 } },
+          h('button', {
+            type: 'button',
+            style: { ...buttonStyle, padding: '4px 10px', fontSize: 12 },
+            onClick: () => void refresh(),
+          }, t('delegationsRefresh')),
+        ),
+      ),
+    ) : null,
+  )
+}

@@ -1,0 +1,386 @@
+/**
+ * Read-only projection of the ACP mirror sessions for the Antigravity panel.
+ *
+ * The ACP transport records every delegation as a durable mirror session
+ * (see `mirror.ts`): a child session whose `parentSession` points at the
+ * delegating parent and whose first event is a `subagent/descriptor` with
+ * `provider: 'subagent-antigravity-acp'`. That descriptor is the honest
+ * marker — headless and local runs never produce it, so filtering on it
+ * keeps this projection specific to ACP mirrors.
+ *
+ * This module folds each mirror's event log into a compact list of steps
+ * (prompt, tool calls, result, outcome) that the sidebar panel renders.
+ * It is best-effort and read-only: a malformed or unreadable mirror is
+ * skipped (with a warning) rather than failing the whole list.
+ */
+import type { Session, SessionEvent, SessionHeader, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import type { Logger } from '@deepseek-ai/cordis'
+import type SessionPersistence from '@deepseek-ai/dsh-session-persistence'
+import { readFile } from 'node:fs/promises'
+import { zstdDecompress } from 'node:zlib'
+
+/** The descriptor provider marker written by `mirror.ts` on every ACP mirror. */
+export const MIRROR_PROVIDER = 'subagent-antigravity-acp'
+
+/** One folded step of a mirror run. */
+export interface MirrorStep {
+  /** Step kind discriminator. */
+  kind: 'prompt' | 'tool' | 'result' | 'answer' | 'outcome'
+  /** Tool name (tool steps only). */
+  name?: string
+  /** Truncated text body (prompt/answer/result/outcome). */
+  text?: string
+  /** Whether a tool result was an error. */
+  isError?: boolean
+  /** Step ordinal within the run. */
+  index: number
+}
+
+/** One ACP mirror run, ready for panel rendering. */
+export interface MirrorRun {
+  /** Mirror session id (doubles as the runtime run id). */
+  sessionId: string
+  /** Parent session id that delegated this run, when recorded. */
+  parentSessionId?: string
+  /** Display label from the descriptor, when present. */
+  label?: string
+  /** Model recorded on the assistant message source, when present. */
+  model?: string
+  /** Creation time (ms epoch). */
+  createdAt: number
+  /** Terminal disposition: 'completed' | 'aborted' | 'error' | 'running'. */
+  status: string
+  /** Folded steps in log order. */
+  steps: MirrorStep[]
+}
+
+/**
+ * Zstd magic bytes: 0x28 0xB5 0x2F 0xFD (little-endian frame descriptor).
+ * The session persistence layer writes `.jsonl.zstd` artifacts with this
+ * signature; plaintext `.jsonl` artifacts have no such prefix.
+ */
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+
+/**
+ * Read a session log artifact (`.jsonl.zstd` or plaintext `.jsonl`) into
+ * decoded text. Decompression is async via Node's built-in `node:zlib`
+ * `zstdDecompress` — no external binary, no event-loop blocking.
+ *
+ * Detection is by magic bytes first, `.zstd` extension second: the
+ * persistence layer reports `kind: 'jsonl'` for both compressed and
+ * plaintext artifacts, so the extension alone is not a reliable signal.
+ */
+async function readSessionLogText(path: string): Promise<string> {
+  const raw = await readFile(path)
+  if (raw.length >= 4 && raw.subarray(0, 4).equals(ZSTD_MAGIC)) {
+    const decompressed = await new Promise<Buffer>((resolve, reject) => {
+      zstdDecompress(raw, (err, result) => {
+        if (err !== null) reject(err)
+        else resolve(result)
+      })
+    })
+    return decompressed.toString('utf8')
+  }
+  if (path.endsWith('.zstd')) {
+    // Extension says zstd but magic bytes do not match: treat as plaintext
+    // (a truncated or corrupt file) rather than failing the whole scan.
+    return raw.toString('utf8')
+  }
+  return raw.toString('utf8')
+}
+
+/**
+ * Parse JSONL text into session events, tolerating torn trailing lines
+ * (interrupted writes) and the leading `session` header line. Each line is
+ * parsed independently; a single malformed line is skipped, not fatal.
+ */
+function parseEventLines(text: string): readonly SessionEvent[] {
+  const events: SessionEvent[] = []
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed === '') continue
+    try {
+      const parsed = JSON.parse(trimmed) as { type?: string }
+      // Skip the session header line: it is not a SessionEvent.
+      if (parsed.type === 'session') continue
+      events.push(parsed as SessionEvent)
+    } catch {
+      // Torn line (interrupted write) or malformed JSON: skip, do not abort.
+    }
+  }
+  return events
+}
+
+/**
+ * Read and parse one cold session's events from its persistence location.
+ * Returns undefined when the artifact is missing or unreadable.
+ */
+async function readColdEvents(
+  location: { kind: string; path?: string } | undefined,
+  sessionId: string,
+  logger?: Logger,
+): Promise<readonly SessionEvent[] | undefined> {
+  if (location !== undefined && location.kind === 'jsonl' && location.path !== undefined) {
+    try {
+      const text = await readSessionLogText(location.path)
+      return parseEventLines(text)
+    } catch (error) {
+      logger?.warn(
+        `subagent-antigravity-acp: cold mirror read failed for ${sessionId} (${location.path}): ${error instanceof Error ? error.message : String(error)}`,
+      )
+      return undefined
+    }
+  }
+  // No usable location artifact: the session cannot be read from disk.
+  return undefined
+}
+
+/**
+ * List every ACP mirror session (live + persisted), newest first, with folded steps.
+ * Sessions whose descriptor is missing or not ours are skipped.
+ *
+ * Merges live sessions (in-memory SessionStore) with cold/persisted sessions
+ * (on-disk via SessionPersistence) so the delegation history survives restart.
+ *
+ * @param sessions - the live in-memory session store.
+ * @param persistence - the session persistence service, when composed.
+ * @param logger - optional logger for cold-read diagnostics.
+ * @param parentSessionId - when set, only mirrors delegated from this parent
+ *   session are returned; the header check happens before any disk read, so
+ *   unrelated subagent logs are never decompressed.
+ */
+export async function listMirrorRuns(
+  sessions: SessionStore,
+  persistence: SessionPersistence | undefined,
+  logger?: Logger,
+  parentSessionId?: string,
+): Promise<MirrorRun[]> {
+  const runs: MirrorRun[] = []
+  const seen = new Set<string>()
+
+  // 1. Live sessions (in-memory).
+  for (const session of sessions.list()) {
+    try {
+      if (parentSessionId !== undefined) {
+        const header = session.header as SessionHeader
+        if (header.parentSession !== parentSessionId) continue
+      }
+      const run = foldMirror(session.header as SessionHeader, session.snapshotEvents())
+      if (run !== undefined) {
+        runs.push(run)
+        seen.add(run.sessionId)
+      }
+    } catch (error) {
+      logger?.warn(
+        `subagent-antigravity-acp: mirror read failed for ${String(session.header.id)}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+
+  // 2. Cold/persisted sessions (on-disk, not live in memory).
+  if (persistence !== undefined) {
+    try {
+      const snapshots = await persistence.list()
+      for (const snap of snapshots) {
+        const header = snap.header as SessionHeader
+        if (seen.has(header.id)) continue
+        // Only bother reading logs for sessions that look like subagent mirrors.
+        if (header.origin !== 'subagent' || header.parentSession === undefined) continue
+        // Pre-filter by parent before touching disk: the header carries the
+        // linkage, so unrelated subagent logs are never decompressed.
+        if (parentSessionId !== undefined && header.parentSession !== parentSessionId) continue
+        try {
+          const events = await readColdEvents(snap.location, String(header.id), logger)
+          if (events === undefined) continue
+          const run = foldMirror(header, events)
+          if (run !== undefined) runs.push(run)
+        } catch (error) {
+          logger?.warn(
+            `subagent-antigravity-acp: cold mirror fold failed for ${String(header.id)}: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      }
+    } catch (error) {
+      logger?.warn(
+        `subagent-antigravity-acp: cold mirror scan failed: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+
+  runs.sort((a, b) => b.createdAt - a.createdAt)
+  return runs
+}
+
+/**
+ * Fold one mirror session by id (live first, then persisted), or undefined
+ * when it is not an ACP mirror (missing descriptor, different provider, or
+ * unknown id).
+ */
+export async function readMirrorRun(
+  sessions: SessionStore,
+  persistence: SessionPersistence | undefined,
+  sessionId: string,
+  logger?: Logger,
+): Promise<MirrorRun | undefined> {
+  // Try live first.
+  const session = sessions.get(sessionId as SessionId)
+  if (session !== undefined) {
+    try {
+      return foldMirror(session.header as SessionHeader, session.snapshotEvents())
+    } catch (error) {
+      logger?.warn(
+        `subagent-antigravity-acp: mirror read failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+      return undefined
+    }
+  }
+
+  // Try persisted: locate the snapshot first (cheap), then read its artifact.
+  if (persistence !== undefined) {
+    try {
+      const snapshots = await persistence.list()
+      const snap = snapshots.find(s => s.header.id === sessionId)
+      if (snap !== undefined) {
+        const events = await readColdEvents(snap.location, sessionId, logger)
+        if (events !== undefined) {
+          return foldMirror(snap.header as SessionHeader, events)
+        }
+      }
+    } catch (error) {
+      logger?.warn(
+        `subagent-antigravity-acp: cold mirror lookup failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+
+  return undefined
+}
+
+/**
+ * Fold one session's header + events into a MirrorRun, or undefined when it
+ * is not an ACP mirror. Works with both live and cold session data.
+ */
+function foldMirror(header: SessionHeader, events: readonly SessionEvent[]): MirrorRun | undefined {
+  // The descriptor is the mirror marker; without it this is not our session.
+  const descriptor = events.find((event) => event.type === 'subagent/descriptor')
+  const data = (descriptor?.data ?? {}) as { provider?: unknown; label?: unknown }
+  if (data.provider !== MIRROR_PROVIDER) return undefined
+
+  const steps: MirrorStep[] = []
+  let index = 0
+  let model: string | undefined
+  let status = 'running'
+
+  for (const event of events) {
+    const payload = (event.data ?? {}) as Record<string, unknown>
+    switch (event.type) {
+      case 'user/message': {
+        const text = firstUserText(payload)
+        if (text !== undefined && text !== '') {
+          steps.push({ kind: 'prompt', text: truncate(text), index: index++ })
+        }
+        break
+      }
+      case 'tool/call': {
+        steps.push({ kind: 'tool', name: stringOr(payload.name, 'tool'), index: index++ })
+        break
+      }
+      case 'tool/result': {
+        const message = payload.message as { content?: unknown; isError?: unknown } | undefined
+        steps.push({
+          kind: 'result',
+          text: truncate(resultText(message?.content)),
+          isError: message?.isError === true,
+          index: index++,
+        })
+        break
+      }
+      case 'assistant/message': {
+        const message = payload.message as { content?: unknown; source?: { model?: unknown } } | undefined
+        // Type-guard the model field: a non-string value from a malformed cold
+        // log would fail the client's strict zod codec for the whole response.
+        if (typeof message?.source?.model === 'string') model = message.source.model
+        const text = answerText(message?.content)
+        if (text !== undefined && text !== '') {
+          steps.push({ kind: 'answer', text: truncate(text), index: index++ })
+        }
+        break
+      }
+      case 'turn/end': {
+        const reason = payload.reason as { kind?: unknown } | undefined
+        // Type-guard the reason kind: same codec-safety rationale as model.
+        status = typeof reason?.kind === 'string' ? reason.kind : 'completed'
+        steps.push({ kind: 'outcome', text: status, index: index++ })
+        break
+      }
+      default:
+        break
+    }
+  }
+
+  const parentSessionId = typeof header.parentSession === 'string' ? header.parentSession : undefined
+  const label = typeof data.label === 'string' ? data.label : undefined
+  return {
+    sessionId: String(header.id ?? ''),
+    ...(parentSessionId === undefined ? {} : { parentSessionId }),
+    ...(label === undefined ? {} : { label }),
+    ...(model === undefined ? {} : { model }),
+    createdAt: typeof header.createdAt === 'number' ? header.createdAt : 0,
+    status,
+    steps,
+  }
+}
+
+/** First non-empty user text block, skipping system-reminder injections. */
+function firstUserText(payload: Record<string, unknown>): string | undefined {
+  const content = payload.content
+  if (!Array.isArray(content)) return undefined
+  for (const block of content) {
+    if (block && typeof block === 'object' && (block as { type?: string }).type === 'text') {
+      const text = (block as { text?: string }).text ?? ''
+      if (text !== '' && !text.startsWith('<system-reminder>')) return text
+    }
+  }
+  return undefined
+}
+
+/** Concatenate the text blocks of an assistant message (reasoning excluded). */
+function answerText(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return undefined
+  const parts = content
+    .filter((block): block is { type: string; text: string } =>
+      Boolean(block) && typeof block === 'object' && (block as { type?: string }).type === 'text'
+      && typeof (block as { text?: unknown }).text === 'string')
+    .map((block) => block.text)
+  return parts.length > 0 ? parts.join('\n') : undefined
+}
+
+/** Human-readable text for a tool result payload. */
+function resultText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    const parts = content
+      .map((block) => {
+        if (typeof block === 'string') return block
+        if (block && typeof block === 'object' && typeof (block as { text?: unknown }).text === 'string') {
+          return (block as { text: string }).text
+        }
+        return ''
+      })
+      .filter((text) => text !== '')
+    if (parts.length > 0) return parts.join('\n')
+  }
+  return ''
+}
+
+function stringOr(value: unknown, fallback: string): string {
+  return typeof value === 'string' && value !== '' ? value : fallback
+}
+
+/** Truncate a text body to a panel-friendly length. */
+function truncate(text: string, max = 400): string {
+  return text.length <= max ? text : `${text.slice(0, max)}…`
+}
+
+/** Re-export the session id brand type for callers that need it. */
+export type { SessionId }
