@@ -14,6 +14,12 @@
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import { createTypertRemoteInfo } from '@deepseek-ai/dsh-typert-protocol/remote-info'
 import React, { type CSSProperties } from 'react'
+// Portal the delegation modal into document.body so ancestor overflow/stacking
+// contexts of the footer slot can never clip it. `react-dom` is a DSH web
+// platform seed (the shell exposes react/react-dom/react-dom/client), so the
+// plugin stays dependency-free and shares the host's single React instance.
+// Types: `declare module 'react-dom'` in client/types.d.ts (not a real dep).
+import { createPortal } from 'react-dom'
 import { z } from 'zod'
 import type { TypertRemoteCodecSpec } from '@deepseek-ai/dsh-typert-protocol'
 
@@ -1150,7 +1156,10 @@ function DelegationFooterButton(props: Record<string, unknown>) {
       style: footerEntryStyle,
       onClick: () => { setOpen(true) },
     }, t('delegations')),
-    open ? h(React.Fragment, null,
+    // Portal the modal into document.body (React keeps the event bubbling
+    // through this component's tree, so onClose/refresh handlers still work,
+    // but the DOM never passes through the footer slot's clipped subtree).
+    open ? createPortal(h(React.Fragment, null,
       h('div', { style: overlayStyle, onClick: () => setOpen(false) }),
       h('div', { style: windowStyle },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
@@ -1200,6 +1209,6 @@ function DelegationFooterButton(props: Record<string, unknown>) {
           }, t('delegationsRefresh')),
         ),
       ),
-    ) : null,
+    ), document.body) : null,
   )
 }
