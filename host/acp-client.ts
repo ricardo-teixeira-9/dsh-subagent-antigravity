@@ -502,6 +502,10 @@ export class AcpClient {
 
   /** Serialize a message as newline-delimited JSON and write to stdin. */
   private writeLine(message: AcpMessage): void {
+    // I5: Guard against writing to an ended/destroyed stream. Node emits
+    // ERR_STREAM_WRITE_AFTER_END as an async 'error' event (not a sync throw),
+    // so a try/catch around .write() won't catch it. Check stream state first.
+    if (this.closed || this.stdin.writableEnded || this.stdin.destroyed) return;
     try {
       const json = JSON.stringify(message);
       if (this.onStdinChunk) this.onStdinChunk(json);
@@ -607,6 +611,8 @@ export class AcpClient {
 
   /** Handle a request from the agent that expects a response (client-side). */
   private async handleClientRequest(request: AcpJsonRpcRequest): Promise<void> {
+    // I5: Guard against writing to a dead/closing stdin.
+    if (this.closed || this.closing) return;
     const { id, method, params } = request;
 
     if (method === 'session/request_permission') {
@@ -681,10 +687,12 @@ export interface AcpClientSpawnOptions {
   requestTimeoutMs?: number;
   /** Grace period for termination in ms. */
   graceMs?: number;
-  /** Abort signal for the spawn. */
-  signal?: AbortSignal;
-  /** Environment variables to merge. */
-  env?: Record<string, string>;
+  /**
+   * Environment variables for the child process. REQUIRED: passing undefined
+   * would make Node inherit the entire process.env (leaking DSH_* secrets).
+   * The caller must supply an explicitly scoped env (see agyEnv()).
+   */
+  env: Record<string, string>;
 }
 
 /**
@@ -707,6 +715,8 @@ export function spawnAcpProcess(options: AcpClientSpawnOptions): {
     stdio: ['pipe', 'pipe', 'pipe'],
     // Do NOT spread process.env: it leaks DSH_* harness variables and
     // secrets into the child. Only pass the explicitly scoped env.
+    // `env` is required (not optional) — undefined would make Node
+    // inherit the entire process.env, defeating this isolation.
     env: options.env,
     // Do NOT pass signal to spawn(): it kills the child immediately on
     // abort, bypassing the graceful session/cancel → SIGTERM → SIGKILL

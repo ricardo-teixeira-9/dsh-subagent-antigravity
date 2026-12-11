@@ -340,8 +340,11 @@ export class AntigravityUseCasesService extends TypertRemoteService {
             useCases,
             quotaGate: this.quotaGate,
             approval: () => ctx.get('approval') as NonNullable<AcpProviderDeps['approval']> extends () => infer T ? T : never,
-            sessions: ctx.get('sessions') as SessionStore | undefined,
-            sessionPersistence: ctx.get('sessionPersistence') as SessionPersistence | undefined,
+            // I6: Pass live getters so a late-loading or restarting
+            // sessions/sessionPersistence service is picked up on the next
+            // delegation instead of being snapshotted once at startup.
+            sessions: () => ctx.get('sessions') as SessionStore | undefined,
+            sessionPersistence: () => ctx.get('sessionPersistence') as SessionPersistence | undefined,
             logger: ctx.logger('subagent-antigravity-acp'),
             spawnAcpProcess: (opts) => {
               const child = spawn(opts.executable, opts.args, {

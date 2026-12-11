@@ -97,7 +97,15 @@ export function buildPresetSettings(preset: PermissionPreset, workspace: string)
     throw new Error(`permissionPreset workspace must be an absolute path (got ${JSON.stringify(workspace)})`)
   }
   // Normalize: strip trailing slashes (but keep the root '/').
-  const ws = trimmed.replace(/[\/]+$/, '') || (isPosixAbs ? '/' : trimmed)
+  // I7: Strip both '/' and '\' trailing separators. Preserve Windows drive
+  // roots (C:/ or C:\) and POSIX root (/) — a bare 'C:' or '/' from stripping
+  // would be invalid or grant whole-filesystem access.
+  let ws = trimmed.replace(/[/\\]+$/, '')
+  if (ws === '' || ws === 'C:' || ws === 'c:') {
+    // All separators were stripped — this was either '/', 'C:/', or 'C:\'.
+    // Keep the original form (with separator) to preserve the root/drive.
+    ws = trimmed
+  }
   // Escape backslashes FIRST, then ')' — rule syntax is `name(arg)`, so an
   // unescaped ')' would close the argument early and inject additional
   // rules. Order matters: escaping ')' first would turn a literal '\)' into
@@ -124,10 +132,13 @@ export function buildPresetSettings(preset: PermissionPreset, workspace: string)
             `read_file(${wsEscaped})`,
             'command(git)',
           ],
-          // SECURITY: deny all file writes. Git commands are allowed above;
-          // all other shell commands are soft-denied by agy's default
-          // request-review mode for unlisted commands (no explicit deny
-          // needed for non-git commands — they fall through to the default).
+          // SECURITY: `always-proceed` auto-approves ALL tool confirmations,
+          // so `permissions.deny` is the ONLY enforcement boundary. Deny all
+          // file writes. NOTE: agy 1.5.29 deny rules take precedence over
+          // allow rules, so adding `command(*)` to deny would block git too
+          // (verified empirically). This preset is therefore NOT a git-only
+          // sandbox: all shell commands pass under always-proceed. Use `off`
+          // or `workspace-readonly` when strict command restriction is needed.
           deny: ['write_file(*)'],
         },
       }

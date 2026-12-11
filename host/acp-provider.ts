@@ -37,10 +37,14 @@ const DIAGNOSTIC_LIMIT = 4_096
 function clip(text: string): string {
   const bytes = Buffer.byteLength(text, 'utf8')
   if (bytes <= DIAGNOSTIC_LIMIT) return text
-  // Slice by character count that fits within the byte limit (approximate:
-  // worst case 4 bytes/char, but most text is 1-3 bytes/char).
-  const maxChars = Math.floor(DIAGNOSTIC_LIMIT)
-  return text.slice(0, maxChars) + '\n[truncated]'
+  // I3: Byte-safe truncation. Walk the buffer backward past UTF-8 continuation
+  // bytes so we never split mid-codepoint (which would emit U+FFFD).
+  const buf = Buffer.from(text, 'utf8')
+  let end = DIAGNOSTIC_LIMIT
+  // UTF-8 continuation bytes have the form 10xxxxxx (0x80..0xBF). Walk back
+  // while the byte at `end` is a continuation byte (we're inside a codepoint).
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--
+  return buf.subarray(0, end).toString('utf8') + '\n[truncated]'
 }
 
 // ─── Dependency / config shapes ──────────────────────────────────────────────
@@ -85,7 +89,6 @@ export interface AcpProviderDeps {
     cwd: string
     args: readonly string[]
     env: Record<string, string>
-    signal?: AbortSignal
   }): {
     process: import('node:child_process').ChildProcess
     client: AcpClient
@@ -94,14 +97,16 @@ export interface AcpProviderDeps {
    * The durable session store (dsh-session), used to mirror each ACP run into
    * an inspectable child session. Optional: when absent the run still works,
    * it is simply not mirrored (no transparency log).
+   * Read live via getter so a late-loading or restarting service is picked up.
    */
-  sessions?: SessionStore
+  sessions?: SessionStore | (() => SessionStore | undefined)
   /**
    * The durable session persistence service (dsh-session-persistence), used to
    * write the mirror session's event log to disk so it survives restarts.
    * Optional: when absent the mirror is in-memory only (ephemeral).
+   * Read live via getter so a late-loading or restarting service is picked up.
    */
-  sessionPersistence?: SessionPersistence
+  sessionPersistence?: SessionPersistence | (() => SessionPersistence | undefined)
   /** Logger for best-effort mirror diagnostics; never fails the run. */
   logger: Logger
 }
@@ -298,13 +303,35 @@ export class AcpAntigravityProvider implements SubagentProvider {
       return allowAny ? { optionId: allowAny.optionId } : null
     }
 
+    // I1: Bail out BEFORE spawning if the signal is already aborted.
+    // Spawning agy for a pre-aborted delegation wastes resources, creates
+    // an orphaned mirror session on disk, and sends RPCs until graceMs.
+    // Return a run handle that immediately settles as aborted.
+    if (request.signal.aborted) {
+      const abortResult = settleRunResult({
+        attempt: async () => ({ output: [] as { type: 'text'; text: string }[], stopReason: 'aborted' as const }),
+        collectOutput: () => [],
+        collectDiagnostic: () => undefined,
+        cancelled: () => true,
+        signal: request.signal,
+        onAbort: () => {},
+      })
+      return subprocessRunHandle({
+        id: randomUUID() as unknown as SessionId,
+        result: abortResult,
+        signal: request.signal,
+        onAbort: () => {},
+        requestCancel: () => {},
+        teardown: async () => {},
+      })
+    }
+
     // Spawn the ACP process
     const { process: child, client } = this.deps.spawnAcpProcess({
       executable,
       cwd,
       args,
       env: this.agyEnv(),
-      signal: request.signal,
     })
 
     // Mirror session: project the streamed turn into a durable, inspectable
@@ -313,9 +340,17 @@ export class AcpAntigravityProvider implements SubagentProvider {
     // share one identity; the session itself is created on a later macrotask
     // (see below) so the runtime's post-`start()` duplicate-id check passes.
     const runId = randomUUID() as unknown as SessionId
-    const mirror = this.deps.sessions === undefined
+    // I6: Resolve sessions/sessionPersistence live via getters so a
+    // late-loading or restarting service is picked up on the next delegation.
+    const sessionsStore = typeof this.deps.sessions === 'function'
+      ? (this.deps.sessions as () => SessionStore | undefined)()
+      : this.deps.sessions
+    const persistSvc = typeof this.deps.sessionPersistence === 'function'
+      ? (this.deps.sessionPersistence as () => SessionPersistence | undefined)()
+      : this.deps.sessionPersistence
+    const mirror = sessionsStore === undefined
       ? undefined
-      : new SessionMirror(this.deps.sessions, this.deps.logger, this.deps.sessionPersistence)
+      : new SessionMirror(sessionsStore, this.deps.logger, persistSvc)
 
     // Wire the permission policy now that the client exists.
     client.setPermissionHandler(async req => resolvePermission(req as never))
@@ -330,14 +365,9 @@ export class AcpAntigravityProvider implements SubagentProvider {
         try { child.kill('SIGTERM') } catch { /* already dead */ }
       }, this.config.graceMs)
     }
-    // Check already-aborted BEFORE attaching the listener: if the signal
-    // is already aborted, addEventListener('abort') never fires and the
-    // spawn would run the full turn before the check at line ~457.
-    if (request.signal.aborted) {
-      onAbort()
-    } else {
-      request.signal.addEventListener('abort', onAbort)
-    }
+    // I1: Wire abort handling. The pre-aborted check above ensures we only
+    // reach here with a live signal, so addEventListener always works.
+    request.signal.addEventListener('abort', onAbort)
 
     // Accumulated output and tool call log for this turn
     const outputChunks: string[] = []
@@ -350,6 +380,14 @@ export class AcpAntigravityProvider implements SubagentProvider {
     let lastUsage: AcpUsageUpdate | null = null
     let byteCount = 0
 
+    // I2: Anonymous tool-call IDs. Using `toolCallsById.size` was broken:
+    // after an anonymous tool_call inserts `anon-0`, size becomes 1, so a
+    // subsequent tool_call_update computes `anon-1` and misses `anon-0`,
+    // creating a duplicate. A monotonic counter + last-anonymous lookup is
+    // stable across call/update pairs (matches mirror.ts anonToolCounter).
+    let anonCounter = 0
+    let lastAnonId: string | null = null
+
     const formatToolLine = (call: { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string }): { label: string; status: string } => {
       const label = call.name ?? call.title ?? call.kind ?? 'unknown'
       const status = call.status ?? 'pending'
@@ -361,10 +399,14 @@ export class AcpAntigravityProvider implements SubagentProvider {
       // Mirror every update into the durable session (best-effort, independent
       // of the output-byte cap that governs the run's returned text).
       mirror?.update(runId, update)
-      if (byteCount >= this.config.maxOutputBytes) return
 
       switch (update.sessionUpdate) {
         case 'agent_message_chunk': {
+          // I3: The byte-cap guard belongs HERE (inside the text case), not
+          // before the switch. Once the cap is hit, tool_call, plan, and
+          // usage_update notifications must still be processed — only text
+          // accumulation stops.
+          if (byteCount >= this.config.maxOutputBytes) break
           const content = update.content as { type?: string; text?: string } | undefined
           if (content?.text) {
             const remaining = this.config.maxOutputBytes - byteCount
@@ -373,7 +415,11 @@ export class AcpAntigravityProvider implements SubagentProvider {
             // char-count slice can overshoot the byte budget by up to 3×.
             // Encode to a Buffer, slice by bytes, then decode back.
             const buf = Buffer.from(content.text, 'utf8')
-            const sliced = buf.subarray(0, remaining)
+            // I3: Walk back past UTF-8 continuation bytes so we never split
+            // mid-codepoint (which would emit U+FFFD replacement characters).
+            let sliceEnd = Math.min(remaining, buf.length)
+            while (sliceEnd > 0 && (buf[sliceEnd] & 0xc0) === 0x80) sliceEnd--
+            const sliced = buf.subarray(0, sliceEnd)
             const text = sliced.toString('utf8')
             outputChunks.push(text)
             byteCount += sliced.length
@@ -391,7 +437,21 @@ export class AcpAntigravityProvider implements SubagentProvider {
         case 'tool_call':
         case 'tool_call_update': {
           const call = update as { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string }
-          const id = call.toolCallId ?? `anon-${toolCallsById.size}`
+          // I2: Resolve the tool-call ID. For anonymous calls (no toolCallId),
+          // use a monotonic counter + last-anonymous lookup so a tool_call
+          // and its matching tool_call_update share the same key.
+          let id: string
+          if (call.toolCallId !== undefined) {
+            id = call.toolCallId
+            lastAnonId = null // reset: next anonymous call gets a new counter
+          } else if (update.sessionUpdate === 'tool_call') {
+            id = `anon-${anonCounter++}`
+            lastAnonId = id
+          } else {
+            // tool_call_update without toolCallId: reuse the last anonymous id
+            id = lastAnonId ?? `anon-${anonCounter++}`
+            lastAnonId = id
+          }
           const { label, status } = formatToolLine(call)
           // Preserve the existing label when the update omits name/title/kind
           // (ACP tool_call_update typically carries only toolCallId + status).
@@ -417,6 +477,13 @@ export class AcpAntigravityProvider implements SubagentProvider {
     })
 
     const attempt = async (): Promise<{ output: readonly { type: 'text'; text: string }[]; stopReason: 'completed' | 'error' | 'aborted'; diagnostic?: string }> => {
+      // I1: Check cancelled/aborted before each major phase so a mid-flight
+      // abort doesn't continue spawning work (mirror.open, initialize,
+      // createSession, prompt).
+      if (cancelled || request.signal.aborted) {
+        await mirror?.close(runId, { kind: 'aborted' })
+        return { output: [], stopReason: 'aborted' }
+      }
       // Open the mirror session on a later macrotask, AFTER the runtime has
       // published the external catalog row for this run id. `start()`'s return
       // is awaited synchronously by the runtime, which then checks
@@ -425,6 +492,12 @@ export class AcpAntigravityProvider implements SubagentProvider {
       // creating a session under the same id no longer collides.
       if (mirror !== undefined) {
         await new Promise<void>(resolve => setTimeout(resolve, 0))
+        // I1: Re-check after the macrotask yield — abort may have fired during
+        // the setTimeout(0) wait.
+        if (cancelled || request.signal.aborted) {
+          await mirror.close(runId, { kind: 'aborted' })
+          return { output: [], stopReason: 'aborted' }
+        }
         await mirror.open(runId, {
           parentSessionId: request.parent.id,
           cwd,
@@ -434,10 +507,19 @@ export class AcpAntigravityProvider implements SubagentProvider {
         })
       }
       try {
+        // I1: Check cancelled/aborted before each RPC phase.
+        if (cancelled || request.signal.aborted) {
+          await mirror?.close(runId, { kind: 'aborted' })
+          return { output: [], stopReason: 'aborted' }
+        }
         // 1. Initialize — short timeout: a hung handshake must not block for
         // the full printTimeoutMs (which may be 1 hour or indefinite).
         await client.initialize(undefined, { timeoutMs: 10_000 })
 
+        if (cancelled || request.signal.aborted) {
+          await mirror?.close(runId, { kind: 'aborted' })
+          return { output: [], stopReason: 'aborted' }
+        }
         // 2. Create session — model/effort are session/new params, not CLI flags.
         // Short timeout for the same reason as initialize.
         // NOTE: the per-use-case `mode` (accept-edits etc.) is a headless-CLI
@@ -449,6 +531,10 @@ export class AcpAntigravityProvider implements SubagentProvider {
           ...(effort === '' ? {} : { effort }),
         }, { timeoutMs: 30_000 })
 
+        if (cancelled || request.signal.aborted) {
+          await mirror?.close(runId, { kind: 'aborted' })
+          return { output: [], stopReason: 'aborted' }
+        }
         // 3. Send prompt and wait for the turn-complete response.
         // printTimeoutMs === 0 means "wait indefinitely": pass 0 through so
         // AcpClient.request() skips the timer entirely (the constructor's
@@ -559,6 +645,9 @@ export class AcpAntigravityProvider implements SubagentProvider {
         // path (e.g. abort before the turn settled). Idempotent.
         await mirror?.close(runId, { kind: 'aborted' })
         await client.close().catch(() => {})
+        // I8: If the child never got a PID (spawn failed: ENOENT, EACCES),
+        // 'exit' will never fire — don't wait the full graceMs.
+        if (child.pid === undefined) return
         // Already exited normally — nothing to kill or wait for.
         if (child.exitCode !== null || child.signalCode !== null) return
         // Ensure process is dead (guard against ESRCH on an already-reaped child).

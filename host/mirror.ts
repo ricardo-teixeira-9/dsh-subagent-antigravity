@@ -188,6 +188,21 @@ export class SessionMirror {
         { surfaceOp: 'append' },
       )
       turn.opened = true
+    } catch (err) {
+      // session.append() failed — the session is unusable. Degrade to
+      // in-memory-only and close the handle to avoid leaking the write lock.
+      if (handle !== undefined) {
+        try { await handle.close() } catch { /* best-effort cleanup */ }
+        turn.handle = undefined
+      }
+      this.logger.warn(
+        `subagent-antigravity-acp: mirror open append failed for run ${runId}, degrading to in-memory: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      this.turns.set(runId, turn)
+      return true
+    }
+
+    try {
       // Persist the initial events.
       await this.persistSuffix(turn)
     } catch (err) {
@@ -302,6 +317,14 @@ export class SessionMirror {
         `subagent-antigravity-acp: mirror close failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
       )
     } finally {
+      // I4: Close the persistence handle in the OUTER finally so an append()
+      // or persistSuffix() throw cannot leak the write lock. The inner
+      // try/finally around persistSuffix is now redundant but kept for
+      // clarity (double-close is safe — handle.close() is idempotent).
+      if (turn.handle !== undefined) {
+        try { await turn.handle.close() } catch { /* best-effort cleanup */ }
+        turn.handle = undefined
+      }
       this.turns.delete(runId)
     }
   }
