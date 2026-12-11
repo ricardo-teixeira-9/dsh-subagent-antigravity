@@ -16,6 +16,7 @@ import { Context, Service, type Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { RemoteError, Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
+import type { SessionStore } from '@deepseek-ai/dsh-session'
 import { AntigravityProvider, type ProviderConfig } from './provider.ts'
 import { AcpAntigravityProvider, type AcpProviderConfig, type AcpProviderDeps } from './acp-provider.ts'
 import { AcpClient } from './acp-client.ts'
@@ -55,6 +56,8 @@ declare module '@deepseek-ai/cordis' {
         }
       }
     }
+    /** The durable session store (dsh-session), used to mirror ACP runs. */
+    sessions: SessionStore
     /** The Antigravity use-case catalog service. */
     antigravityUseCases: AntigravityUseCasesService
   }
@@ -117,7 +120,7 @@ function validateMode(mode: string): void {
  * Host service for the Antigravity use-case catalog and delegation provider.
  */
 export class AntigravityUseCasesService extends TypertRemoteService {
-  static inject = ['subagents', 'subprocess', 'storageDomain']
+  static inject = ['subagents', 'subprocess', 'storageDomain', 'sessions']
 
   static Config: z<{
     providerName?: string; command?: string; mode?: string; model?: string; effort?: string
@@ -256,6 +259,8 @@ export class AntigravityUseCasesService extends TypertRemoteService {
               useCases,
               quotaGate: this.quotaGate,
               approval: ctx.get('approval') as AcpProviderDeps['approval'],
+              sessions: ctx.sessions,
+              logger: ctx.logger('subagent-antigravity-acp'),
               spawnAcpProcess: (opts) => {
                 const child = spawn(opts.executable, opts.args, {
                   cwd: opts.cwd,

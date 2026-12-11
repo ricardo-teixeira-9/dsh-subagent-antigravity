@@ -1,0 +1,355 @@
+/**
+ * Session mirroring for the ACP (agy) subagent provider.
+ *
+ * The host `dsh-subagent` runtime treats an external (ACP) activation as a
+ * catalog-only leaf: the streamed turn lives in the spawned `agy` process and
+ * never becomes a durable, inspectable session. That is correct for execution
+ * (the run is genuinely external) but leaves the caller with no way to review
+ * what the subagent actually did — the transparency gap this module closes.
+ *
+ * Strategy: project the ACP `session/update` stream into a DSH child session
+ * owned by the delegating parent. The mirror is a `origin: 'subagent'` session
+ * carrying a `one-shot` `subagent/descriptor`, so the session controller's
+ * subagent address authorization (origin === 'subagent' + parentSession match +
+ * a present descriptor whose mode matches the address) resolves it to an
+ * openable log. It is read-only evidence, never a continuable conversation:
+ * `one-shot` is the honest mode for a run whose state lives in the external
+ * process, and it keeps the mirror out of the resumable-children path.
+ *
+ * The mirror is best-effort. A failure to create or append is logged and never
+ * fails the delegation — the run's real result is carried by the runtime's own
+ * settlement, independent of this log.
+ */
+import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import { createUserMessage, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
+import type { AssistantStreamRecord, TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import type { TurnEndReason } from '@deepseek-ai/dsh-session/types'
+import { SUBAGENT_DESCRIPTOR_VERSION } from '@deepseek-ai/dsh-subagent'
+import type { Logger } from '@deepseek-ai/cordis'
+import type { AcpSessionUpdate } from './acp-client.ts'
+
+/** One ACP turn projected into the mirror, keyed by the runtime run id. */
+interface MirrorTurn {
+  readonly session: Session
+  /** Contiguous logical turn counter (ACP emits one turn per delegation). */
+  turn: number
+  /** Current step within the turn; ACP emits a single step per turn. */
+  step: number
+  /** toolCallId → seq of the `tool/call` event, for pairing tool results. */
+  readonly openToolCalls: Map<string, { callId: ToolCallId; seq: number }>
+  /** Whether the turn was opened but not yet closed. */
+  opened: boolean
+  closed: boolean
+  /** Accumulated assistant text across message chunks (final message body). */
+  text: string[]
+  /** Accumulated reasoning across thought chunks. */
+  reasoning: string[]
+  /** Last token-usage report from the agent, if any. */
+  usage?: TokenUsage
+  /** Provider/model id recorded on the assistant message source. */
+  model?: string
+}
+
+/**
+ * Incrementally projects ACP `session/update` notifications into a durable
+ * mirror session. One projector per delegation; `open` mints the session and
+ * opens the turn, the update handler folds streamed chunks, and `close`
+ * finalizes the assistant message and closes the turn.
+ */
+export class SessionMirror {
+  private readonly turns = new Map<string, MirrorTurn>()
+  private readonly sessions: SessionStore
+  private readonly logger: Logger
+
+  constructor(sessions: SessionStore, logger: Logger) {
+    this.sessions = sessions
+    this.logger = logger
+  }
+
+  /**
+   * Create the mirror child session and open its first turn. Must be called
+   * after the runtime has published the external catalog row (so the run id is
+   * already taken and a same-id session would collide); the caller schedules
+   * this on a later macrotask for that reason.
+   *
+   * @param runId - the runtime run id; doubles as the mirror session id.
+   * @param opts - parent linkage, working directory, display label, model.
+   * @returns true when a mirror was created and is ready to receive updates.
+   */
+  open(
+    runId: string,
+    opts: {
+      parentSessionId: SessionId
+      cwd: string
+      label?: string
+      model: string
+      prompt: string
+    },
+  ): boolean {
+    let session: Session
+    try {
+      session = this.sessions.create(runId as unknown as SessionId, {
+        meta: {
+          cwd: opts.cwd,
+          parentSession: opts.parentSessionId,
+          origin: 'subagent',
+        },
+      })
+    } catch (err) {
+      // A collision (id already exists) or store rejection must not fail the
+      // delegation; skip mirroring for this run and say so once.
+      this.logger.warn(
+        `subagent-antigravity-acp: mirror session create failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return false
+    }
+
+    const turn: MirrorTurn = {
+      session,
+      turn: 0,
+      step: 0,
+      openToolCalls: new Map(),
+      opened: false,
+      closed: false,
+      text: [],
+      reasoning: [],
+      ...(opts.model === '' ? {} : { model: opts.model }),
+    }
+
+    try {
+      // Identity descriptor first: the subagent address authorization reads
+      // the `subagent` projection from this event, so it must be present.
+      session.append('subagent/descriptor', {
+        version: SUBAGENT_DESCRIPTOR_VERSION,
+        mode: 'one-shot',
+        provider: 'subagent-antigravity-acp',
+        ...(opts.label === undefined ? {} : { label: opts.label }),
+      })
+      session.append('turn/start', { turn: 0 })
+      session.append('step/start', { turn: 0, step: 0 })
+      // The delegation prompt, as the turn's user message.
+      session.append(
+        'user/message',
+        createUserMessage({
+          content: [{ type: 'text', text: opts.prompt }],
+          source: { kind: 'user' },
+        }),
+        { surfaceOp: 'append' },
+      )
+      turn.opened = true
+    } catch (err) {
+      this.logger.warn(
+        `subagent-antigravity-acp: mirror open failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return false
+    }
+
+    this.turns.set(runId, turn)
+    return true
+  }
+
+  /** Fold one ACP `session/update` notification into the open mirror turn. */
+  update(runId: string, update: AcpSessionUpdate): void {
+    const turn = this.turns.get(runId)
+    if (turn === undefined || turn.closed) return
+    try {
+      this.foldUpdate(turn, update)
+    } catch (err) {
+      // A single malformed update must not abort the stream; log and continue.
+      this.logger.warn(
+        `subagent-antigravity-acp: mirror update failed (${update.sessionUpdate}) for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  }
+
+  /**
+   * Finalize the assistant message and close the turn. Safe to call once;
+   * a second call is a no-op.
+   *
+   * @param outcome - terminal disposition to record on `turn/end`.
+   */
+  close(runId: string, outcome: MirrorOutcome): void {
+    const turn = this.turns.get(runId)
+    if (turn === undefined || turn.closed) return
+    turn.closed = true
+    const { session } = turn
+    try {
+      // Close any tool calls the agent left open (no result streamed).
+      for (const [, open] of turn.openToolCalls) {
+        session.append('tool/result', serializable({
+          turn: turn.turn,
+          step: turn.step,
+          message: createToolResultMessage({
+            callId: open.callId,
+            content: [{ type: 'text', text: '(no result streamed)' }],
+            isError: true,
+          }),
+          error: { name: 'AcpNoResult', code: 'no-result', reason: 'tool call closed without a streamed result' },
+        }), { surfaceOp: 'append' })
+      }
+      turn.openToolCalls.clear()
+
+      // The assistant message: reasoning (if any) then text.
+      const content: Array<{ type: 'text'; text: string } | { type: 'reasoning'; text: string }> = []
+      const reasoning = turn.reasoning.join('').trim()
+      if (reasoning !== '') content.push({ type: 'reasoning', text: reasoning })
+      const text = turn.text.join('')
+      if (text !== '') content.push({ type: 'text', text })
+      if (content.length > 0) {
+        session.append('assistant/message', serializable({
+          turn: turn.turn,
+          step: turn.step,
+          message: createAssistantMessage({
+            content,
+            source: { provider: 'antigravity-agy', model: turn.model ?? 'agy' },
+          }),
+          stream: buildStreamRecord(text, reasoning),
+          ...(turn.usage === undefined ? {} : { usage: turn.usage }),
+        }), { surfaceOp: 'append' })
+      }
+
+      session.append('step/end', { turn: turn.turn, step: turn.step })
+      session.append('turn/end', { turn: turn.turn, reason: toTurnEndReason(outcome) })
+    } catch (err) {
+      this.logger.warn(
+        `subagent-antigravity-acp: mirror close failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    } finally {
+      this.turns.delete(runId)
+    }
+  }
+
+  private foldUpdate(turn: MirrorTurn, update: AcpSessionUpdate): void {
+    const { session } = turn
+    switch (update.sessionUpdate) {
+      case 'agent_message_chunk': {
+        const content = update.content as { type?: string; text?: string } | undefined
+        if (content?.text) turn.text.push(content.text)
+        break
+      }
+      case 'agent_thought_chunk': {
+        const content = update.content as { type?: string; text?: string } | undefined
+        if (content?.text) turn.reasoning.push(content.text)
+        break
+      }
+      case 'tool_call': {
+        const call = update as { toolCallId?: string; name?: string; title?: string; kind?: string; rawInput?: unknown; args?: unknown }
+        const rawId = call.toolCallId ?? `tool-${turn.openToolCalls.size}`
+        const callId = rawId as unknown as ToolCallId
+        const name = call.name ?? call.title ?? call.kind ?? 'tool'
+        const event = session.append('tool/call', {
+          turn: turn.turn,
+          step: turn.step,
+          callId,
+          name,
+          arguments: safeJson(call.rawInput ?? call.args ?? {}),
+        })
+        turn.openToolCalls.set(rawId, { callId, seq: event.seq })
+        break
+      }
+      case 'tool_call_update': {
+        const call = update as { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string; rawInput?: unknown; args?: unknown; content?: unknown }
+        const rawId = call.toolCallId ?? `tool-${turn.openToolCalls.size}`
+        const open = turn.openToolCalls.get(rawId)
+        if (open === undefined) break
+        const status = call.status ?? 'completed'
+        const isError = status === 'failed' || status === 'error'
+        session.append('tool/result', serializable({
+          turn: turn.turn,
+          step: turn.step,
+          message: createToolResultMessage({
+            callId: open.callId,
+            content: [{ type: 'text', text: toolResultText(call) }],
+            isError,
+          }),
+          ...(isError ? { error: { name: 'AcpToolError', code: 'tool-failed', reason: `tool status=${status}` } } : {}),
+        }), { surfaceOp: 'append' })
+        turn.openToolCalls.delete(rawId)
+        break
+      }
+      case 'usage_update': {
+        // ACP `usage_update` is quota telemetry, not token usage; ignore for
+        // the token-usage field (the mirror records no token accounting it
+        // does not actually have).
+        break
+      }
+      default:
+        break
+    }
+  }
+}
+
+/**
+ * JSON round-trip an event payload before appending.
+ *
+ * `Session.append` validates that the event data is JSON-serializable
+ * (via `JSON.stringify` → `JSON.parse`). The `create*Message` factories
+ * return objects with branded/branded-like properties that survive
+ * `JSON.stringify` but fail the internal snapshot check because they carry
+ * `undefined` prototype-chain fields or symbol-keyed metadata. A plain
+ * `JSON.parse(JSON.stringify(...))` produces a clean, serializable plain
+ * object that always passes.
+ */
+function serializable<T>(payload: T): T {
+  return JSON.parse(JSON.stringify(payload)) as T
+}
+
+/** Terminal disposition recorded on the mirror's closing `turn/end`. */
+export type MirrorOutcome =
+  | { kind: 'completed' }
+  | { kind: 'aborted' }
+  | { kind: 'error'; message: string; code?: string }
+
+/** Map a mirror outcome to the durable `turn/end` reason vocabulary. */
+function toTurnEndReason(outcome: MirrorOutcome): TurnEndReason {
+  switch (outcome.kind) {
+    case 'completed':
+      return { kind: 'completed' }
+    case 'aborted':
+      return { kind: 'aborted', reason: { kind: 'user' } }
+    case 'error':
+      return { kind: 'error', error: { message: outcome.message, code: outcome.code ?? 'acp-error' } }
+  }
+}
+
+/** Build a compact assistant stream record from the accumulated text/reasoning. */
+function buildStreamRecord(text: string, reasoning: string): AssistantStreamRecord[] {
+  const records: AssistantStreamRecord[] = []
+  const now = Date.now()
+  if (reasoning !== '') {
+    records.push({ type: 'reasoning-chunks', time0: now, index: 0, dt: [0], texts: [reasoning] })
+  }
+  if (text !== '') {
+    records.push({ type: 'text-chunks', time0: now, index: reasoning === '' ? 0 : 1, dt: [0], texts: [text] })
+  }
+  return records
+}
+
+/** Best-effort JSON serialization for tool-call arguments (never throws). */
+function safeJson(value: unknown): string {
+  try {
+    return JSON.stringify(value ?? {})
+  } catch {
+    return '{}'
+  }
+}
+
+/** Human-readable text for a tool result, from whatever the agent streamed. */
+function toolResultText(call: { content?: unknown; rawInput?: unknown; args?: unknown; status?: string }): string {
+  const content = call.content
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    const parts = content
+      .map((block) => {
+        if (typeof block === 'string') return block
+        if (block && typeof block === 'object' && 'text' in block && typeof (block as { text?: unknown }).text === 'string') {
+          return (block as { text: string }).text
+        }
+        return ''
+      })
+      .filter((s) => s !== '')
+    if (parts.length > 0) return parts.join('\n')
+  }
+  return `(${call.status ?? 'completed'})`
+}

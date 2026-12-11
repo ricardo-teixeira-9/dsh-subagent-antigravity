@@ -13,9 +13,13 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import type { AssistantStreamRecord, TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import type { Logger } from '@deepseek-ai/cordis'
 import {
   NO_START_CAPABILITIES,
+  SUBAGENT_DESCRIPTOR_VERSION,
   assertPositiveFinite,
   assertUsableCwd,
   settleRunResult,
@@ -25,6 +29,7 @@ import {
   type SubagentRun,
 } from '@deepseek-ai/dsh-subagent'
 import { matchUseCase } from './matching.ts'
+import { SessionMirror, type MirrorOutcome } from './mirror.ts'
 import type { QuotaGate } from './quota.ts'
 import type { UseCase } from './types.ts'
 import { AcpClient, AcpError, type AcpSessionUpdate, type AcpUsageUpdate } from './acp-client.ts'
@@ -82,6 +87,14 @@ export interface AcpProviderDeps {
     process: import('node:child_process').ChildProcess
     client: AcpClient
   }
+  /**
+   * The durable session store (dsh-session), used to mirror each ACP run into
+   * an inspectable child session. Optional: when absent the run still works,
+   * it is simply not mirrored (no transparency log).
+   */
+  sessions?: SessionStore
+  /** Logger for best-effort mirror diagnostics; never fails the run. */
+  logger: Logger
 }
 
 export interface AcpProviderConfig {
@@ -260,6 +273,16 @@ export class AcpAntigravityProvider implements SubagentProvider {
       signal: request.signal,
     })
 
+    // Mirror session: project the streamed turn into a durable, inspectable
+    // child session. Best-effort — a mirror failure never fails the run. The
+    // run id is minted here so the mirror session and the runtime catalog row
+    // share one identity; the session itself is created on a later macrotask
+    // (see below) so the runtime's post-`start()` duplicate-id check passes.
+    const runId = randomUUID() as unknown as SessionId
+    const mirror = this.deps.sessions === undefined
+      ? undefined
+      : new SessionMirror(this.deps.sessions, this.deps.logger)
+
     // Wire the permission policy now that the client exists.
     client.setPermissionHandler(async req => resolvePermission(req as never))
 
@@ -291,6 +314,9 @@ export class AcpAntigravityProvider implements SubagentProvider {
 
     // Register streaming handler
     client.onSessionUpdate((update: AcpSessionUpdate) => {
+      // Mirror every update into the durable session (best-effort, independent
+      // of the output-byte cap that governs the run's returned text).
+      mirror?.update(runId, update)
       if (byteCount >= this.config.maxOutputBytes) return
 
       switch (update.sessionUpdate) {
@@ -339,6 +365,22 @@ export class AcpAntigravityProvider implements SubagentProvider {
     })
 
     const attempt = async (): Promise<{ output: readonly { type: 'text'; text: string }[]; stopReason: 'completed' | 'error' | 'aborted'; diagnostic?: string }> => {
+      // Open the mirror session on a later macrotask, AFTER the runtime has
+      // published the external catalog row for this run id. `start()`'s return
+      // is awaited synchronously by the runtime, which then checks
+      // `assertChildIdAvailable(run.id)` and appends the catalog row before
+      // yielding to the event loop; this callback runs once that completes, so
+      // creating a session under the same id no longer collides.
+      if (mirror !== undefined) {
+        await new Promise<void>(resolve => setTimeout(resolve, 0))
+        mirror.open(runId, {
+          parentSessionId: request.parent.id,
+          cwd,
+          ...(request.label === undefined ? {} : { label: request.label }),
+          model,
+          prompt,
+        })
+      }
       try {
         // 1. Initialize
         await client.initialize()
@@ -360,12 +402,14 @@ export class AcpAntigravityProvider implements SubagentProvider {
         await client.closeSession(session.sessionId).catch(() => {})
 
         if (cancelled || request.signal.aborted) {
+          mirror?.close(runId, { kind: 'aborted' })
           return { output: [], stopReason: 'aborted' }
         }
 
         // Abnormal stop reasons → error, not silent empty success
         const stopReason = turn.stopReason ?? 'end_turn'
         if (stopReason !== 'end_turn') {
+          mirror?.close(runId, { kind: 'error', message: `ACP turn ended with stopReason=${stopReason}`, code: stopReason })
           return {
             output: [],
             stopReason: 'error',
@@ -385,9 +429,11 @@ export class AcpAntigravityProvider implements SubagentProvider {
           blocks.push({ type: 'text', text: '\n--- Tool Activity ---\n' + activityLines.join('\n') })
         }
 
+        mirror?.close(runId, { kind: 'completed' })
         return { output: blocks, stopReason: 'completed' }
       } catch (err) {
         if (cancelled || request.signal.aborted) {
+          mirror?.close(runId, { kind: 'aborted' })
           return { output: [], stopReason: 'aborted' }
         }
 
@@ -395,6 +441,7 @@ export class AcpAntigravityProvider implements SubagentProvider {
         await client.close().catch(() => {})
 
         const message = err instanceof Error ? err.message : String(err)
+        mirror?.close(runId, { kind: 'error', message, code: 'acp-delegation-failed' })
         return {
           output: [],
           stopReason: 'error',
@@ -424,7 +471,7 @@ export class AcpAntigravityProvider implements SubagentProvider {
     })
 
     return subprocessRunHandle({
-      id: randomUUID() as unknown as SessionId,
+      id: runId,
       result,
       signal: request.signal,
       onAbort,
@@ -433,6 +480,9 @@ export class AcpAntigravityProvider implements SubagentProvider {
         client.cancel().catch(() => {})
       },
       teardown: async () => {
+        // Close the mirror if the run ended without attempt() reaching a close
+        // path (e.g. abort before the turn settled). Idempotent.
+        mirror?.close(runId, { kind: 'aborted' })
         await client.close().catch(() => {})
         // Already exited normally — nothing to kill or wait for.
         if (child.exitCode !== null || child.signalCode !== null) return
