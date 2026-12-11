@@ -104,11 +104,12 @@ interface UseCase {
   effort: string
   mode: string
   sandbox: boolean
+  permissionPreset: string
   createdAt: number
   updatedAt: number
 }
-interface UseCaseInput { name: string; description: string; keywords?: string[]; model: string; effort: string; mode: string; sandbox: boolean }
-interface UseCaseUpdate { id: string; name?: string; description?: string; keywords?: string[]; model?: string; effort?: string; mode?: string; sandbox?: boolean }
+interface UseCaseInput { name: string; description: string; keywords?: string[]; model: string; effort: string; mode: string; sandbox: boolean; permissionPreset?: string }
+interface UseCaseUpdate { id: string; name?: string; description?: string; keywords?: string[]; model?: string; effort?: string; mode?: string; sandbox?: boolean; permissionPreset?: string }
 interface QuotaBucket { id: string; name: string; window: string; remainingFraction: number | null; resetTime: string | null }
 interface QuotaGroup { name: string; buckets: QuotaBucket[] }
 interface QuotaStatus { enabled: boolean; thresholdPercent: number; checkedAt: number | null; groups: QuotaGroup[]; error: string | null }
@@ -142,6 +143,7 @@ const useCaseSchema = () => z.object({
   effort: z.string(),
   mode: z.string(),
   sandbox: z.boolean(),
+  permissionPreset: z.string(),
   createdAt: z.number(),
   updatedAt: z.number(),
 })
@@ -154,6 +156,7 @@ const inputSchema = () => z.object({
   effort: z.string(),
   mode: z.string(),
   sandbox: z.boolean(),
+  permissionPreset: z.string().optional(),
 })
 
 const updateSchema = () => z.object({
@@ -165,6 +168,7 @@ const updateSchema = () => z.object({
   effort: z.string().optional(),
   mode: z.string().optional(),
   sandbox: z.boolean().optional(),
+  permissionPreset: z.string().optional(),
 })
 
 const strictString = () => ({
@@ -266,6 +270,39 @@ const strictSetTransportResult = () => ({
   mode: 'strict' as const,
   typeSymbol: `${PACKAGE}#SetTransportResult`,
   create: setTransportResultSchema,
+  jsonSchema: { type: 'object' as const, additionalProperties: true },
+})
+
+const permissionPresetStatusSchema = () => z.object({ preset: z.string() })
+
+const strictPermissionPresetStatus = () => ({
+  mode: 'strict' as const,
+  typeSymbol: `${PACKAGE}#PermissionPresetStatus`,
+  create: permissionPresetStatusSchema,
+  jsonSchema: { type: 'object' as const, additionalProperties: true },
+})
+
+const setPermissionPresetInputSchema = () => z.object({
+  preset: z.string(),
+  expectedRevision: z.number().optional(),
+})
+
+const strictSetPermissionPresetInput = () => ({
+  mode: 'strict' as const,
+  typeSymbol: `${PACKAGE}#SetPermissionPresetInput`,
+  create: setPermissionPresetInputSchema,
+  jsonSchema: { type: 'object' as const, additionalProperties: true },
+})
+
+const setPermissionPresetResultSchema = () => z.union([
+  z.object({ ok: z.literal(true), revision: z.number() }),
+  z.object({ ok: z.literal(false), error: z.string() }),
+])
+
+const strictSetPermissionPresetResult = () => ({
+  mode: 'strict' as const,
+  typeSymbol: `${PACKAGE}#SetPermissionPresetResult`,
+  create: setPermissionPresetResultSchema,
   jsonSchema: { type: 'object' as const, additionalProperties: true },
 })
 
@@ -371,6 +408,13 @@ const CONTRIBUTION = createTypertRemoteInfo({
       parameters: [],
       result: { mode: 'strict', typeSymbol: `${PACKAGE}#TransportStatus`, create: () => z.object({ mode: z.string() }), jsonSchema: { type: 'object' as const, additionalProperties: true } },
     },
+    'antigravityUseCases/permissionPreset': {
+      service: SERVICE,
+      description: 'Read the current workspace permission preset.',
+      invocation: { kind: 'direct' },
+      parameters: [],
+      result: strictPermissionPresetStatus(),
+    },
     'antigravityUseCases/mirrors': {
       service: SERVICE,
       description: 'List the ACP mirror runs (delegation transcripts) for the panel.',
@@ -412,6 +456,13 @@ const CONTRIBUTION = createTypertRemoteInfo({
       invocation: { kind: 'direct' },
       parameters: [param('input', strictSetTransportInput())],
       result: strictSetTransportResult(),
+    },
+    'antigravityUseCases/setPermissionPreset': {
+      service: SERVICE,
+      description: 'Switch the workspace permission preset (headless delegations only).',
+      invocation: { kind: 'direct' },
+      parameters: [param('input', strictSetPermissionPresetInput())],
+      result: strictSetPermissionPresetResult(),
     },
     'antigravityUseCases/create': {
       service: SERVICE,
@@ -508,6 +559,18 @@ export function apply(ctx: ClientContext): void {
       transportAcp: 'ACP',
       transportSaving: 'Saving…',
       transportSaved: 'Saved.',
+      presetTitle: 'Workspace permissions',
+      presetOff: 'Off',
+      presetReadonly: 'Workspace read-only',
+      presetGit: 'Workspace + git',
+      presetFullAuto: 'Full auto',
+      presetInherit: 'Inherit (plugin default)',
+      presetSaving: 'Saving…',
+      presetSaved: 'Saved.',
+      presetHeadlessNote: 'Headless delegations pass these workspace-scoped allow-rules to agy as session-only --settings (never saved to disk). ACP transport uses its own permission prompts instead.',
+      presetAcpNote: 'ACP transport is active: workspace permission presets apply to headless delegations only. agy acp has no --settings flag, so ACP sessions answer permission prompts through the plugin (see the permissionMode setting). Switch to Headless to use presets.',
+      permissionPreset: 'Workspace permissions',
+      permissionPresetHelp: 'Per-use-case permission preset for headless delegations. "Inherit" uses the plugin-level default. ACP transport ignores this (uses permissionMode instead).',
       mirrorsLoading: 'Loading delegations…',
       mirrorStatusCompleted: 'completed',
       mirrorStatusAborted: 'aborted',
@@ -560,10 +623,13 @@ export function apply(ctx: ClientContext): void {
       models: () => call<AgyModelFamily[]>('models'),
       quota: () => call<QuotaStatus>('quota'),
       transport: () => call<{ mode: string }>('transport'),
+      permissionPreset: () => call<{ preset: string }>('permissionPreset'),
       setQuotaConfig: (input: { enabled?: boolean; thresholdPercent?: number; cacheTtlMs?: number; expectedRevision?: number }) =>
         call<{ ok: true; revision: number } | { ok: false; error: string }>('setQuotaConfig', input),
       setTransport: (input: { mode: 'headless' | 'acp'; expectedRevision?: number }) =>
         call<{ ok: true; revision: number } | { ok: false; error: string }>('setTransport', input),
+      setPermissionPreset: (input: { preset: string; expectedRevision?: number }) =>
+        call<{ ok: true; revision: number } | { ok: false; error: string }>('setPermissionPreset', input),
       create: (input: UseCaseInput) => call<UseCase>('create', input),
       update: (update: UseCaseUpdate) => call<UseCase>('update', update),
       delete: (id: string) => call<boolean>('delete', id),
@@ -628,8 +694,10 @@ function PanelIcon() {
 interface QuotaApi {
   quota(): Promise<{ ok: true; value: QuotaStatus } | { ok: false; error: string }>
   transport(): Promise<{ ok: true; value: { mode: string } } | { ok: false; error: string }>
+  permissionPreset(): Promise<{ ok: true; value: { preset: string } } | { ok: false; error: string }>
   setQuotaConfig(input: { enabled?: boolean; thresholdPercent?: number; cacheTtlMs?: number; expectedRevision?: number }): Promise<{ ok: true; value: { ok: true; revision: number } | { ok: false; error: string } } | { ok: false; error: string }>
   setTransport(input: { mode: 'headless' | 'acp'; expectedRevision?: number }): Promise<{ ok: true; value: { ok: true; revision: number } | { ok: false; error: string } } | { ok: false; error: string }>
+  setPermissionPreset(input: { preset: string; expectedRevision?: number }): Promise<{ ok: true; value: { ok: true; revision: number } | { ok: false; error: string } } | { ok: false; error: string }>
 }
 
 function UseCasePanel(props: Record<string, unknown>) {
@@ -694,7 +762,7 @@ function UseCasePanel(props: Record<string, unknown>) {
               h('div', { style: itemMainStyle },
                 h('strong', null, item.name),
                 h('div', { style: mutedStyle }, item.description),
-                h('div', { style: metaStyle }, `${item.model || t('defaultModel')} · ${item.effort || t('defaultEffort')}${item.mode ? ` · ${item.mode}` : ''}${item.sandbox ? ' · sandbox' : ''}`),
+                h('div', { style: metaStyle }, `${item.model || t('defaultModel')} · ${item.effort || t('defaultEffort')}${item.mode ? ` · ${item.mode}` : ''}${item.sandbox ? ' · sandbox' : ''}${item.permissionPreset ? ` · ${item.permissionPreset}` : ''}`),
               ),
               h('div', { style: itemActionsStyle },
                 h('button', { type: 'button', style: buttonStyle, onClick: () => setEditing(item) }, t('edit')),
@@ -957,6 +1025,7 @@ function UseCaseForm(props: {
   const [effort, setEffort] = React.useState(initial?.effort ?? '')
   const [mode, setMode] = React.useState(initial?.mode ?? '')
   const [sandbox, setSandbox] = React.useState(initial?.sandbox ?? false)
+  const [permissionPreset, setPermissionPreset] = React.useState(initial?.permissionPreset ?? '')
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
 
@@ -982,7 +1051,7 @@ function UseCaseForm(props: {
     setBusy(true)
     setError(null)
     const parsedKeywords = keywords.split(',').map(word => word.trim()).filter(word => word !== '')
-    const result = await onSave({ name, description, keywords: parsedKeywords, model, effort: effortUnsupported ? '' : effort, mode, sandbox }, initial?.id)
+    const result = await onSave({ name, description, keywords: parsedKeywords, model, effort: effortUnsupported ? '' : effort, mode, sandbox, permissionPreset }, initial?.id)
     setBusy(false)
     if (!result.ok) setError(t('saveError'))
   }
@@ -1022,6 +1091,15 @@ function UseCaseForm(props: {
       t('sandbox'),
       h('span', { style: helpStyle }, t('sandboxHelp')),
     ),
+    h('label', { style: labelStyle }, t('permissionPreset'),
+      h('select', { style: selectStyle, value: permissionPreset, onChange: (event: { target: { value: string } }) => setPermissionPreset(event.target.value) },
+        h('option', { value: '' }, t('presetInherit')),
+        h('option', { value: 'off' }, t('presetOff')),
+        h('option', { value: 'workspace-readonly' }, t('presetReadonly')),
+        h('option', { value: 'workspace-git' }, t('presetGit')),
+        h('option', { value: 'full-auto' }, t('presetFullAuto')),
+      ),
+      h('span', { style: helpStyle }, t('permissionPresetHelp'))),
     error !== null ? h('p', { style: errorStyle }, error) : null,
     h('div', { style: formActionsStyle },
       h('button', { type: 'submit', style: buttonStyle, disabled: busy }, t('save')),

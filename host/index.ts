@@ -27,6 +27,7 @@ import { QuotaGate, type QuotaGateConfig, type QuotaStatus } from './quota.ts'
 import { useCaseDomain } from './domain.ts'
 import { listMirrorRuns, readMirrorRun, type MirrorRun, type MirrorStep } from './mirror-reader.ts'
 import { EFFORT_LEVELS, AGY_MODES, type AgyModelFamily, type UseCase, type UseCaseInput, type UseCaseUpdate } from './types.ts'
+import { PERMISSION_PRESETS, validatePermissionPreset, type PermissionPreset } from './presets.ts'
 import type { SubagentProvider, SubagentRun, ResolvedSubagentStartRequest } from '@deepseek-ai/dsh-subagent'
 import { NO_START_CAPABILITIES } from '@deepseek-ai/dsh-subagent'
 
@@ -85,6 +86,8 @@ export interface Config {
   readonly transport: Volatile<string>
   /** How the ACP transport answers the agent's session/request_permission prompts. */
   readonly permissionMode: Volatile<string>
+  /** Workspace permission preset for headless delegations (session-only --settings rules). */
+  readonly permissionPreset: Volatile<string>
   /** Live-editable from the Plugins page; the runtime reads them through `.get()`. */
   readonly quotaCheckEnabled: Volatile<boolean>
   readonly quotaUsageThresholdPercent: Volatile<number>
@@ -147,11 +150,15 @@ class DelegatingProvider implements SubagentProvider {
   private acp: AcpAntigravityProvider
   private transport: () => string
 
-  constructor(headless: AntigravityProvider, acp: AcpAntigravityProvider, transport: () => string) {
+  constructor(headless: AntigravityProvider, acp: AcpAntigravityProvider, transport: () => string, providerName: string) {
     this.headless = headless
     this.acp = acp
     this.transport = transport
-    this.name = 'subagent-antigravity'
+    // The registry keys providers by this name and the `dsh-tool-subagent`
+    // row looks the provider up by its configured `provider` value, so the
+    // wrapper must register under the configured providerName (default
+    // 'antigravity'), not under the plugin's settings-entry id.
+    this.name = providerName
   }
 
   async start(request: ResolvedSubagentStartRequest): Promise<SubagentRun> {
@@ -172,6 +179,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
     extraArgs?: string[]; printTimeoutMs?: number; maxOutputBytes?: number; graceMs?: number
     transport?: 'headless' | 'acp'
     permissionMode?: 'auto-allow' | 'auto-deny' | 'ask'
+    permissionPreset?: 'off' | 'workspace-readonly' | 'workspace-git' | 'full-auto'
     quotaCheckEnabled?: boolean; quotaUsageThresholdPercent?: number; quotaCacheTtlMs?: number
   }, Config> = z.object({
     providerName: z.string().default('antigravity'),
@@ -188,6 +196,13 @@ export class AntigravityUseCasesService extends TypertRemoteService {
     // prompts: auto-allow (default), auto-deny, or ask (raises a DSH approval
     // card per prompt; fails closed when no approval channel is available).
     permissionMode: z.string().pattern(/^(auto-allow|auto-deny|ask)$/).default('auto-allow').volatile(),
+    // Workspace permission preset for headless delegations: off (default, no
+    // extra rules), workspace-readonly (read_file of the child cwd),
+    // workspace-git (read_file + command(git)), or full-auto (read/write +
+    // all commands). Applied per delegation via `agy -p --settings <json>`,
+    // scoped to the delegation's workspace. Headless-only: `agy acp` has no
+    // --settings flag; ACP permissions go through permissionMode instead.
+    permissionPreset: z.string().pattern(/^(off|workspace-readonly|workspace-git|full-auto)$/).default('off').volatile(),
     // Pre-delegation quota gate: before each delegation, probe `agy usage`
     // and ask the user for one-shot permission (through ctx.approval) when
     // any quota bucket's usage is at or above the threshold percent.
@@ -203,6 +218,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
   private readonly quotaGate: QuotaGate
   private readonly providerConfig: ProviderConfig
   private readonly transportMode: () => string
+  private readonly readPermissionPreset: () => string
   private providerDisposal: (() => void) | undefined
   /** True when this fiber opened the domain (so it owns the close); false when reusing a facility-held one. */
   private openedDomain = false
@@ -221,6 +237,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
       graceMs: config.graceMs,
     }
     this.transportMode = () => config.transport.get()
+    this.readPermissionPreset = () => config.permissionPreset.get()
     this.catalog = new ModelCatalog(
       (command: string) => ctx.subprocess.resolveExecutable(command, undefined, undefined),
       async (argv) => {
@@ -303,6 +320,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
         const headlessProvider = new AntigravityProvider(
           { subprocess: ctx.subprocess, useCases, quotaGate: this.quotaGate },
           this.providerConfig,
+          this.readPermissionPreset,
         )
         const acpProvider = new AcpAntigravityProvider(
           {
@@ -337,6 +355,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
           headlessProvider,
           acpProvider,
           () => config.transport.get(),
+          config.providerName,
         )
         this.providerDisposal = ctx.subagents.registerProvider(delegating)
       }).catch(() => { /* domain open failure surfaces via Service.init */ })
@@ -394,6 +413,33 @@ export class AntigravityUseCasesService extends TypertRemoteService {
   @Remote('transport')
   async transport(): Promise<{ mode: string }> {
     return { mode: this.transportMode() }
+  }
+
+  /** Current permission preset for the panel's preset selector. */
+  @Remote('permissionPreset')
+  async permissionPreset(): Promise<{ preset: string }> {
+    return { preset: this.readPermissionPreset() }
+  }
+
+  /** Switch the workspace permission preset (headless delegations only). */
+  @Remote('setPermissionPreset')
+  async setPermissionPreset(input: { preset: string; expectedRevision?: number }): Promise<{ ok: true; revision: number } | { ok: false; error: string }> {
+    if (!(PERMISSION_PRESETS as readonly string[]).includes(input.preset)) {
+      return { ok: false, error: `preset must be one of ${PERMISSION_PRESETS.join(', ')}` }
+    }
+    const settings = this.ctx.get('settings') as
+      | { update(ns: string, patch: Record<string, unknown>, expected?: number): Promise<unknown>; describe(): { ns: string; revision: number }[] }
+      | undefined
+    if (settings === undefined) {
+      return { ok: false, error: 'the settings service is not composed; the permission preset cannot be saved' }
+    }
+    try {
+      await settings.update(SETTINGS_ENTRY_ID, { permissionPreset: input.preset }, input.expectedRevision)
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+    const row = settings.describe().find(candidate => candidate.ns === SETTINGS_ENTRY_ID)
+    return { ok: true, revision: row?.revision ?? 0 }
   }
 
   /** Switch the transport mode (headless or acp). */
@@ -588,6 +634,8 @@ export class AntigravityUseCasesService extends TypertRemoteService {
     const mode = typeof input.mode === 'string' ? input.mode.trim() : ''
     validateMode(mode)
     const sandbox = input.sandbox === true
+    const permissionPreset = typeof input.permissionPreset === 'string' ? input.permissionPreset.trim() : ''
+    if (permissionPreset !== '') validatePermissionPreset(permissionPreset)
     const keywords = normalizeKeywords(input.keywords)
     const now = Date.now()
     const record: UseCase = {
@@ -599,6 +647,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
       effort,
       mode,
       sandbox,
+      permissionPreset,
       createdAt: now,
       updatedAt: now,
     }
@@ -623,12 +672,14 @@ export class AntigravityUseCasesService extends TypertRemoteService {
       effort: update.effort !== undefined ? update.effort.trim() : current.effort,
       mode: update.mode !== undefined ? update.mode.trim() : current.mode,
       sandbox: update.sandbox !== undefined ? update.sandbox === true : current.sandbox,
+      permissionPreset: update.permissionPreset !== undefined ? update.permissionPreset.trim() : current.permissionPreset,
       updatedAt: Date.now(),
     }
     if (next.name === '') throw invalid('name must be a non-empty string')
     if (next.description === '') throw invalid('description must be a non-empty string')
     validateEffort(next.effort)
     validateMode(next.mode)
+    if (next.permissionPreset !== '') validatePermissionPreset(next.permissionPreset)
     await table.put(next.id, next)
     return next
   }

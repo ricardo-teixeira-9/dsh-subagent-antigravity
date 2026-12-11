@@ -64,6 +64,12 @@ export interface UseCase {
   readonly mode: string
   /** When true, pass `--sandbox` to the agy CLI for terminal-restricted execution. */
   readonly sandbox: boolean
+  /**
+   * Workspace permission preset for this use case's headless delegations:
+   * `off`, `workspace-readonly`, `workspace-git`, or `full-auto`.
+   * Empty string `''` means "inherit the plugin-level config default".
+   */
+  readonly permissionPreset: string
   /** Creation timestamp (ms UTC). */
   readonly createdAt: number
   /** Last-update timestamp (ms UTC). */
@@ -79,6 +85,7 @@ export interface UseCaseInput {
   readonly effort: string
   readonly mode: string
   readonly sandbox: boolean
+  readonly permissionPreset?: string
 }
 
 /** Input accepted by update (partial; id identifies the record). */
@@ -91,4 +98,5 @@ export interface UseCaseUpdate {
   readonly effort?: string
   readonly mode?: string
   readonly sandbox?: boolean
+  readonly permissionPreset?: string
 }

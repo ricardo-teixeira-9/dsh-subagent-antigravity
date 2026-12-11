@@ -32,6 +32,8 @@ This plugin is the one in its category that **thinks before it spends**: it prob
 
   Without these, headless runs are auto-denied by the `jetski` sandbox. Narrow the globs to your needs (e.g. `command(git)`) rather than using `--dangerously-skip-permissions`.
 
+- **Per-use-case workspace permission presets (headless only)** — each use case in the sidebar panel can pin its own workspace permission preset (**Inherit**, **Off**, **Workspace read-only**, **Workspace + git**, **Full auto**). When a delegation matches a use case, that use case's preset is applied; when it's empty ("Inherit"), the plugin-level `permissionPreset` config default is used instead. Each delegation passes the preset's allow-rules to `agy -p` as session-only `--settings` JSON scoped to the delegation's workspace directory; nothing is written to disk. **These presets apply to headless delegations only**: the `agy acp` transport has no `--settings` flag, so ACP sessions answer permission prompts through the plugin's own `permissionMode` setting (auto-allow / auto-deny / ask) instead.
+
 ## Installation
 
 1. Clone this repository and build:

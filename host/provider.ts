@@ -25,6 +25,7 @@ import {
   type SubagentRun,
 } from '@deepseek-ai/dsh-subagent'
 import { matchUseCase } from './matching.ts'
+import { PERMISSION_PRESETS, buildPresetSettings, type PermissionPreset } from './presets.ts'
 import type { QuotaGate } from './quota.ts'
 import type { UseCase } from './types.ts'
 
@@ -137,7 +138,12 @@ export class AntigravityProvider implements SubagentProvider {
   readonly capabilities = NO_START_CAPABILITIES
   readonly inheritsParentContext = false
 
-  constructor(private readonly deps: ProviderDeps, private readonly config: ProviderConfig) {
+  constructor(
+    private readonly deps: ProviderDeps,
+    private readonly config: ProviderConfig,
+    /** Live permission preset accessor (volatile config); read at each delegation. */
+    private readonly permissionPreset: () => string = () => 'off',
+  ) {
     this.name = config.providerName
   }
 
@@ -179,8 +185,8 @@ export class AntigravityProvider implements SubagentProvider {
     return env
   }
 
-  /** Resolve the model/effort/mode/sandbox route for one delegation: use-case match wins; else config defaults. */
-  private route(request: ResolvedSubagentStartRequest): { model: string; effort: string; mode: string; sandbox: boolean } {
+  /** Resolve the model/effort/mode/sandbox/preset route for one delegation: use-case match wins; else config defaults. */
+  private route(request: ResolvedSubagentStartRequest): { model: string; effort: string; mode: string; sandbox: boolean; permissionPreset: string } {
     const taskText = [request.label ?? '', this.promptText(request.prompt)].filter(part => part !== '').join('\n')
     const match = matchUseCase(this.deps.useCases(), taskText)
     if (match !== undefined) {
@@ -189,9 +195,10 @@ export class AntigravityProvider implements SubagentProvider {
         effort: match.useCase.effort,
         mode: match.useCase.mode || this.config.mode,
         sandbox: match.useCase.sandbox,
+        permissionPreset: match.useCase.permissionPreset || this.permissionPreset(),
       }
     }
-    return { model: this.config.model, effort: this.config.effort, mode: this.config.mode, sandbox: false }
+    return { model: this.config.model, effort: this.config.effort, mode: this.config.mode, sandbox: false, permissionPreset: this.permissionPreset() }
   }
 
   async start(request: ResolvedSubagentStartRequest): Promise<SubagentRun> {
@@ -220,7 +227,7 @@ export class AntigravityProvider implements SubagentProvider {
 
     // Resolve the executable before spawning (fails loud, not as ENOENT).
     const executable = await this.deps.subprocess.resolveExecutable(this.config.command, undefined, request.signal)
-    const { model, effort, mode, sandbox } = this.route(request)
+    const { model, effort, mode, sandbox, permissionPreset } = this.route(request)
 
     const argv = [
       executable,
@@ -232,6 +239,18 @@ export class AntigravityProvider implements SubagentProvider {
     if (model !== undefined && model !== '') argv.push('--model', model)
     if (effort !== undefined && effort !== '') argv.push('--effort', effort)
     if (sandbox) argv.push('--sandbox')
+    // Workspace permission preset: session-only --settings rules scoped to the
+    // delegation's workspace (headless-only; `agy acp` has no --settings flag).
+    // Per-use-case preset wins; empty falls back to the plugin-level config default.
+    // Defensive: unknown values fall back to 'off' (no extra rules) rather than throwing.
+    const rawPreset = permissionPreset || this.permissionPreset()
+    const preset: PermissionPreset = PERMISSION_PRESETS.includes(rawPreset as PermissionPreset)
+      ? (rawPreset as PermissionPreset)
+      : 'off'
+    const presetSettings = buildPresetSettings(preset, cwd)
+    if (presetSettings !== undefined) {
+      argv.push('--settings', JSON.stringify(presetSettings))
+    }
     argv.push(...this.config.extraArgs)
 
     const handle = this.deps.subprocess.spawn({

@@ -21,6 +21,9 @@ const useCaseSchema = z.object({
   effort: z.string(),
   mode: z.string(),
   sandbox: z.boolean(),
+  // Backward compatibility: records stored before the per-use-case preset
+  // feature lack the field; default to '' ("inherit the plugin-level config").
+  permissionPreset: z.string().default(''),
   createdAt: z.number(),
   updatedAt: z.number(),
 })
@@ -28,7 +31,10 @@ const useCaseSchema = z.object({
 export const useCaseDomain = defineDomain({
   name: 'antigravity_use_cases',
   version: 1,
-  tables: { use_cases: domainTable<string, UseCase>(useCaseSchema) },
+  // The zod input type has `permissionPreset: string | undefined` (it defaults
+  // to '' for legacy records) while UseCase.permissionPreset is a required
+  // string; the cast bridges that deliberate gap.
+  tables: { use_cases: domainTable<string, UseCase>(useCaseSchema as z.ZodType<UseCase>) },
 })
 
 export type UseCaseDomain = typeof useCaseDomain
