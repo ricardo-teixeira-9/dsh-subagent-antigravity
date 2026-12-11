@@ -46,6 +46,33 @@ class FakeSessionStore {
   }
 }
 
+/** Minimal SessionHandle fake that records appended events. */
+class FakeSessionHandle {
+  readonly appended: SessionEvent[][] = []
+  closed = false
+
+  async append(events: readonly SessionEvent[]): Promise<void> {
+    this.appended.push([...events])
+  }
+
+  async close(): Promise<void> {
+    this.closed = true
+  }
+}
+
+/** Minimal SessionPersistence fake that creates FakeSessionHandles. */
+class FakePersistence {
+  readonly handles: FakeSessionHandle[] = []
+  failCreate = false
+
+  async create(): Promise<FakeSessionHandle> {
+    if (this.failCreate) throw new Error('persistence down')
+    const handle = new FakeSessionHandle()
+    this.handles.push(handle)
+    return handle as never
+  }
+}
+
 const fakeLogger = {
   warn: () => {},
   error: () => {},
@@ -67,10 +94,10 @@ function findEvent(session: Session, type: string): SessionEvent | undefined {
 }
 
 describe('SessionMirror', () => {
-  it('creates a subagent-origin session linked to its parent', () => {
+  it('creates a subagent-origin session linked to its parent', async () => {
     const store = new FakeSessionStore()
     const mirror = new SessionMirror(store as unknown as SessionStore, fakeLogger)
-    const ok = mirror.open('run-1', {
+    const ok = await mirror.open('run-1', {
       parentSessionId: PARENT,
       cwd: '/tmp/child',
       label: 'review-task',
@@ -84,10 +111,10 @@ describe('SessionMirror', () => {
     assert.equal(header?.cwd, '/tmp/child')
   })
 
-  it('projects prompt, tool activity, assistant text, and closes the turn', () => {
+  it('projects prompt, tool activity, assistant text, and closes the turn', async () => {
     const store = new FakeSessionStore()
     const mirror = new SessionMirror(store as unknown as SessionStore, fakeLogger)
-    mirror.open('run-2', {
+    await mirror.open('run-2', {
       parentSessionId: PARENT,
       cwd: '/tmp/child',
       model: 'gemini-3-pro',
@@ -98,7 +125,7 @@ describe('SessionMirror', () => {
     mirror.update('run-2', { sessionUpdate: 'tool_call', toolCallId: 'tc-1', name: 'read_file', rawInput: { path: 'x' } })
     mirror.update('run-2', { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed', content: [{ type: 'text', text: 'file body' }] })
     mirror.update('run-2', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'world' } })
-    mirror.close('run-2', { kind: 'completed' })
+    await mirror.close('run-2', { kind: 'completed' })
 
     const types = eventTypes(store, 'run-2')
     // Descriptor first, then the turn bracket with projected content.
@@ -135,13 +162,13 @@ describe('SessionMirror', () => {
     assert.equal((turnEnd as unknown as { data: { reason: { kind: string } } }).data.reason.kind, 'completed')
   })
 
-  it('closes a left-open tool call as an error on close', () => {
+  it('closes a left-open tool call as an error on close', async () => {
     const store = new FakeSessionStore()
     const mirror = new SessionMirror(store as unknown as SessionStore, fakeLogger)
-    mirror.open('run-3', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'p' })
+    await mirror.open('run-3', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'p' })
     mirror.update('run-3', { sessionUpdate: 'tool_call', toolCallId: 'tc-x', name: 'shell' })
     // No tool_call_update arrives — close must synthesize an error result.
-    mirror.close('run-3', { kind: 'error', message: 'boom', code: 'x' })
+    await mirror.close('run-3', { kind: 'error', message: 'boom', code: 'x' })
 
     const session = store.get('run-3' as unknown as SessionId)!
     const toolResult = findEvent(session, 'tool/result')
@@ -153,29 +180,65 @@ describe('SessionMirror', () => {
     assert.equal((turnEnd as unknown as { data: { reason: { kind: string } } }).data.reason.kind, 'error')
   })
 
-  it('is best-effort: a create failure returns false and never throws', () => {
+  it('is best-effort: a create failure returns false and never throws', async () => {
     const brokenStore = {
       create: () => {
         throw new Error('store down')
       },
     } as unknown as SessionStore
     const mirror = new SessionMirror(brokenStore, fakeLogger)
-    const ok = mirror.open('run-4', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'p' })
+    const ok = await mirror.open('run-4', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'p' })
     assert.equal(ok, false)
     // Updates and close on a non-opened run are silent no-ops.
     mirror.update('run-4', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x' } })
-    mirror.close('run-4', { kind: 'completed' })
+    await mirror.close('run-4', { kind: 'completed' })
   })
 
-  it('ignores updates after close (idempotent close)', () => {
+  it('ignores updates after close (idempotent close)', async () => {
     const store = new FakeSessionStore()
     const mirror = new SessionMirror(store as unknown as SessionStore, fakeLogger)
-    mirror.open('run-5', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'p' })
-    mirror.close('run-5', { kind: 'completed' })
+    await mirror.open('run-5', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'p' })
+    await mirror.close('run-5', { kind: 'completed' })
     const session = store.get('run-5' as unknown as SessionId)!
     const before = (session.snapshotEvents() as readonly SessionEvent[]).length
     mirror.update('run-5', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'late' } })
-    mirror.close('run-5', { kind: 'completed' })
+    await mirror.close('run-5', { kind: 'completed' })
     assert.equal((store.get('run-5' as unknown as SessionId)!.snapshotEvents() as readonly SessionEvent[]).length, before)
+  })
+
+  it('persists events to the durable handle when persistence is available', async () => {
+    const store = new FakeSessionStore()
+    const persistence = new FakePersistence()
+    const mirror = new SessionMirror(store as unknown as SessionStore, fakeLogger, persistence as never)
+    await mirror.open('run-6', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'persist me' })
+    assert.equal(persistence.handles.length, 1, 'persistence handle must be created')
+    assert.equal(persistence.handles[0]!.closed, false, 'handle must still be open')
+
+    mirror.update('run-6', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' } })
+    await mirror.close('run-6', { kind: 'completed' })
+
+    // The handle should have been closed (flush + release ownership).
+    assert.equal(persistence.handles[0]!.closed, true, 'handle must be closed after close()')
+    // Events were appended in batches: initial suffix + update suffix + close suffix.
+    const totalAppended = persistence.handles[0]!.appended.flat()
+    assert.ok(totalAppended.length > 0, 'events must have been persisted')
+    const types = totalAppended.map(e => e.type)
+    assert.ok(types.includes('subagent/descriptor'), 'descriptor must be persisted')
+    assert.ok(types.includes('turn/end'), 'turn/end must be persisted')
+  })
+
+  it('degrades gracefully when persistence.create fails', async () => {
+    const store = new FakeSessionStore()
+    const persistence = new FakePersistence()
+    persistence.failCreate = true
+    const mirror = new SessionMirror(store as unknown as SessionStore, fakeLogger, persistence as never)
+    const ok = await mirror.open('run-7', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'no persist' })
+    // Mirror still works in-memory even though persistence failed.
+    assert.equal(ok, true)
+    mirror.update('run-7', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'still works' } })
+    await mirror.close('run-7', { kind: 'completed' })
+    // The session log is intact.
+    const types = eventTypes(store, 'run-7')
+    assert.ok(types.includes('turn/end'))
   })
 })

@@ -23,8 +23,10 @@
 import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
 import { createUserMessage, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import type { AssistantStreamRecord, TokenUsage } from '@deepseek-ai/dsh-llm'
+import { SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
 import type { TurnEndReason } from '@deepseek-ai/dsh-session/types'
+import type { SessionHandle, SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { SUBAGENT_DESCRIPTOR_VERSION } from '@deepseek-ai/dsh-subagent'
 import type { Logger } from '@deepseek-ai/cordis'
 import type { AcpSessionUpdate } from './acp-client.ts'
@@ -32,6 +34,10 @@ import type { AcpSessionUpdate } from './acp-client.ts'
 /** One ACP turn projected into the mirror, keyed by the runtime run id. */
 interface MirrorTurn {
   readonly session: Session
+  /** Durable persistence handle; undefined when persistence is unavailable. */
+  readonly handle?: SessionHandle
+  /** Number of events already persisted to the handle. */
+  storedCount: number
   /** Contiguous logical turn counter (ACP emits one turn per delegation). */
   turn: number
   /** Current step within the turn; ACP emits a single step per turn. */
@@ -61,10 +67,12 @@ export class SessionMirror {
   private readonly turns = new Map<string, MirrorTurn>()
   private readonly sessions: SessionStore
   private readonly logger: Logger
+  private readonly persistence?: SessionPersistence
 
-  constructor(sessions: SessionStore, logger: Logger) {
+  constructor(sessions: SessionStore, logger: Logger, persistence?: SessionPersistence) {
     this.sessions = sessions
     this.logger = logger
+    this.persistence = persistence
   }
 
   /**
@@ -73,11 +81,15 @@ export class SessionMirror {
    * already taken and a same-id session would collide); the caller schedules
    * this on a later macrotask for that reason.
    *
+   * When a `SessionPersistence` is available, the session's event log is also
+   * written to durable storage (a `.jsonl.zstd` artifact) so the mirror
+   * survives restarts. Persistence failures degrade to in-memory-only.
+   *
    * @param runId - the runtime run id; doubles as the mirror session id.
    * @param opts - parent linkage, working directory, display label, model.
    * @returns true when a mirror was created and is ready to receive updates.
    */
-  open(
+  async open(
     runId: string,
     opts: {
       parentSessionId: SessionId
@@ -86,7 +98,7 @@ export class SessionMirror {
       model: string
       prompt: string
     },
-  ): boolean {
+  ): Promise<boolean> {
     let session: Session
     try {
       session = this.sessions.create(runId as unknown as SessionId, {
@@ -105,8 +117,23 @@ export class SessionMirror {
       return false
     }
 
+    // Open a durable persistence handle so the mirror survives restarts.
+    // Best-effort: a persistence failure degrades to in-memory-only.
+    let handle: SessionHandle | undefined
+    if (this.persistence !== undefined) {
+      try {
+        handle = await this.persistence.create(session.header)
+      } catch (err) {
+        this.logger.warn(
+          `subagent-antigravity-acp: mirror persistence create failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
+
     const turn: MirrorTurn = {
       session,
+      ...(handle === undefined ? {} : { handle }),
+      storedCount: 0,
       turn: 0,
       step: 0,
       openToolCalls: new Map(),
@@ -138,6 +165,8 @@ export class SessionMirror {
         { surfaceOp: 'append' },
       )
       turn.opened = true
+      // Persist the initial events.
+      await this.persistSuffix(turn)
     } catch (err) {
       this.logger.warn(
         `subagent-antigravity-acp: mirror open failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
@@ -155,6 +184,12 @@ export class SessionMirror {
     if (turn === undefined || turn.closed) return
     try {
       this.foldUpdate(turn, update)
+      // Best-effort persist the new suffix (fire-and-forget; errors logged).
+      void this.persistSuffix(turn).catch((err: unknown) => {
+        this.logger.warn(
+          `subagent-antigravity-acp: mirror persist failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      })
     } catch (err) {
       // A single malformed update must not abort the stream; log and continue.
       this.logger.warn(
@@ -167,9 +202,12 @@ export class SessionMirror {
    * Finalize the assistant message and close the turn. Safe to call once;
    * a second call is a no-op.
    *
+   * Persists the final suffix and closes the durable handle (flush + close)
+   * so the mirror session survives restarts.
+   *
    * @param outcome - terminal disposition to record on `turn/end`.
    */
-  close(runId: string, outcome: MirrorOutcome): void {
+  async close(runId: string, outcome: MirrorOutcome): Promise<void> {
     const turn = this.turns.get(runId)
     if (turn === undefined || turn.closed) return
     turn.closed = true
@@ -211,12 +249,31 @@ export class SessionMirror {
 
       session.append('step/end', { turn: turn.turn, step: turn.step })
       session.append('turn/end', { turn: turn.turn, reason: toTurnEndReason(outcome) })
+
+      // Persist the final suffix and close the durable handle.
+      await this.persistSuffix(turn)
+      if (turn.handle !== undefined) {
+        await turn.handle.close()
+      }
     } catch (err) {
       this.logger.warn(
         `subagent-antigravity-acp: mirror close failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
       )
     } finally {
       this.turns.delete(runId)
+    }
+  }
+
+  /**
+   * Append the unsaved event suffix to the durable persistence handle.
+   * Mirrors the agent-loop's `appendUnstoredSuffix` pattern.
+   */
+  private async persistSuffix(turn: MirrorTurn): Promise<void> {
+    if (turn.handle === undefined) return
+    const suffix = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount))
+    if (suffix.length > 0) {
+      await turn.handle.append(suffix)
+      turn.storedCount += suffix.length
     }
   }
 

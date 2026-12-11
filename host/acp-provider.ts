@@ -16,6 +16,7 @@ import { randomUUID } from 'node:crypto'
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand'
 import type { AssistantStreamRecord, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { Logger } from '@deepseek-ai/cordis'
 import {
   NO_START_CAPABILITIES,
@@ -93,6 +94,12 @@ export interface AcpProviderDeps {
    * it is simply not mirrored (no transparency log).
    */
   sessions?: SessionStore
+  /**
+   * The durable session persistence service (dsh-session-persistence), used to
+   * write the mirror session's event log to disk so it survives restarts.
+   * Optional: when absent the mirror is in-memory only (ephemeral).
+   */
+  sessionPersistence?: SessionPersistence
   /** Logger for best-effort mirror diagnostics; never fails the run. */
   logger: Logger
 }
@@ -281,7 +288,7 @@ export class AcpAntigravityProvider implements SubagentProvider {
     const runId = randomUUID() as unknown as SessionId
     const mirror = this.deps.sessions === undefined
       ? undefined
-      : new SessionMirror(this.deps.sessions, this.deps.logger)
+      : new SessionMirror(this.deps.sessions, this.deps.logger, this.deps.sessionPersistence)
 
     // Wire the permission policy now that the client exists.
     client.setPermissionHandler(async req => resolvePermission(req as never))
@@ -373,7 +380,7 @@ export class AcpAntigravityProvider implements SubagentProvider {
       // creating a session under the same id no longer collides.
       if (mirror !== undefined) {
         await new Promise<void>(resolve => setTimeout(resolve, 0))
-        mirror.open(runId, {
+        await mirror.open(runId, {
           parentSessionId: request.parent.id,
           cwd,
           ...(request.label === undefined ? {} : { label: request.label }),
@@ -402,14 +409,14 @@ export class AcpAntigravityProvider implements SubagentProvider {
         await client.closeSession(session.sessionId).catch(() => {})
 
         if (cancelled || request.signal.aborted) {
-          mirror?.close(runId, { kind: 'aborted' })
+          await mirror?.close(runId, { kind: 'aborted' })
           return { output: [], stopReason: 'aborted' }
         }
 
         // Abnormal stop reasons → error, not silent empty success
         const stopReason = turn.stopReason ?? 'end_turn'
         if (stopReason !== 'end_turn') {
-          mirror?.close(runId, { kind: 'error', message: `ACP turn ended with stopReason=${stopReason}`, code: stopReason })
+          await mirror?.close(runId, { kind: 'error', message: `ACP turn ended with stopReason=${stopReason}`, code: stopReason })
           return {
             output: [],
             stopReason: 'error',
@@ -429,11 +436,11 @@ export class AcpAntigravityProvider implements SubagentProvider {
           blocks.push({ type: 'text', text: '\n--- Tool Activity ---\n' + activityLines.join('\n') })
         }
 
-        mirror?.close(runId, { kind: 'completed' })
+        await mirror?.close(runId, { kind: 'completed' })
         return { output: blocks, stopReason: 'completed' }
       } catch (err) {
         if (cancelled || request.signal.aborted) {
-          mirror?.close(runId, { kind: 'aborted' })
+          await mirror?.close(runId, { kind: 'aborted' })
           return { output: [], stopReason: 'aborted' }
         }
 
@@ -441,7 +448,7 @@ export class AcpAntigravityProvider implements SubagentProvider {
         await client.close().catch(() => {})
 
         const message = err instanceof Error ? err.message : String(err)
-        mirror?.close(runId, { kind: 'error', message, code: 'acp-delegation-failed' })
+        await mirror?.close(runId, { kind: 'error', message, code: 'acp-delegation-failed' })
         return {
           output: [],
           stopReason: 'error',
@@ -482,7 +489,7 @@ export class AcpAntigravityProvider implements SubagentProvider {
       teardown: async () => {
         // Close the mirror if the run ended without attempt() reaching a close
         // path (e.g. abort before the turn settled). Idempotent.
-        mirror?.close(runId, { kind: 'aborted' })
+        await mirror?.close(runId, { kind: 'aborted' })
         await client.close().catch(() => {})
         // Already exited normally — nothing to kill or wait for.
         if (child.exitCode !== null || child.signalCode !== null) return
