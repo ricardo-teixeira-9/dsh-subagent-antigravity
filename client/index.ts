@@ -852,6 +852,11 @@ function QuotaConfigPage(props: { t: (key: string) => string; form: ConfigPageFo
     setBusy(true)
     setError(null)
     setSaved(false)
+    // I9 nit-fix: mark the upcoming revision bump as self-caused BEFORE
+    // awaiting, so a revision push that lands before mutate() resolves is
+    // still recognised (otherwise the latch stays set and a later external
+    // bump would not clear "Settings saved.").
+    selfSaveRef.current = true
     const ok = await mutate([
       { op: 'set', path: ['quotaCheckEnabled'], value: enabledDraft },
       { op: 'set', path: ['quotaUsageThresholdPercent'], value: threshold },
@@ -861,11 +866,12 @@ function QuotaConfigPage(props: { t: (key: string) => string; form: ConfigPageFo
     ], revision)
     setBusy(false)
     if (ok) {
-      // I9: Mark this revision bump as self-caused so the useEffect doesn't
-      // immediately clear the "Settings saved." confirmation.
-      selfSaveRef.current = true
       setSaved(true)
-    } else setError(t('configSaveError'))
+    } else {
+      // Save failed: no revision bump is coming from us, release the latch.
+      selfSaveRef.current = false
+      setError(t('configSaveError'))
+    }
   }
 
   return h('form', { style: formStyle, onSubmit: submit },
@@ -971,13 +977,22 @@ function QuotaSummary(props: { t: (key: string) => string; quota: QuotaStatus; a
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
   const [saved, setSaved] = React.useState(false)
+  // I9-style: track whether the incoming quota prop change was caused by this
+  // component's own save (onConfigSaved → refresh), so the useEffect below
+  // doesn't immediately wipe the "Saved." confirmation.
+  const selfSaveRef = React.useRef(false)
   // Keep the drafts in step when a fresh quota read lands (e.g. after save or
   // a panel refresh) and the stored threshold differs from what is typed.
   React.useEffect(() => {
     setThresholdDraft(String(quota.thresholdPercent))
     setEnabledDraft(quota.enabled)
     setError(null)
-    setSaved(false)
+    // Only clear `saved` when the refresh was NOT caused by this save.
+    if (selfSaveRef.current) {
+      selfSaveRef.current = false
+    } else {
+      setSaved(false)
+    }
   }, [quota.thresholdPercent, quota.enabled])
   const save = async () => {
     const threshold = Number(thresholdDraft)
@@ -985,15 +1000,22 @@ function QuotaSummary(props: { t: (key: string) => string; quota: QuotaStatus; a
     setBusy(true)
     setError(null)
     setSaved(false)
+    // Mark the upcoming refresh as self-caused BEFORE awaiting, so the
+    // revision/quota bump triggered by onConfigSaved is recognised even if
+    // it lands before the promise resolves.
+    selfSaveRef.current = true
     const result = await api.setQuotaConfig({ enabled: enabledDraft, thresholdPercent: threshold })
     setBusy(false)
-    if (!result.ok) { setError(result.error); return }
+    if (!result.ok) { selfSaveRef.current = false; setError(result.error); return }
     if (result.value.ok) {
       setSaved(true)
       // I8: Notify the parent to re-fetch quota so the displayed threshold,
       // breach highlighting, and enabled/disabled state refresh immediately.
       onConfigSaved()
-    } else setError(result.value.error)
+    } else {
+      selfSaveRef.current = false
+      setError(result.value.error)
+    }
   }
   if (!quota.enabled) {
     return h('p', { style: mutedStyle }, t('quotaDisabled'))

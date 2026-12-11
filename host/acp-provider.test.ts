@@ -164,7 +164,7 @@ function baseConfig(overrides?: Partial<AcpProviderConfig>): AcpProviderConfig {
   }
 }
 
-function baseDeps(client: AcpClient, child: FakeChild): AcpProviderDeps {
+function baseDeps(client: AcpClient, child: FakeChild, overrides?: Partial<AcpProviderDeps>): AcpProviderDeps {
   // The deps interface expects node:child_process.ChildProcess; our FakeChild
   // only implements the handful of methods the provider actually calls. Cast
   // through unknown — the test controls both sides.
@@ -174,6 +174,7 @@ function baseDeps(client: AcpClient, child: FakeChild): AcpProviderDeps {
     useCases: () => [],
     spawnAcpProcess: () => ({ process: childProc, client }),
     logger: fakeLogger,
+    ...overrides,
   }
 }
 
@@ -325,6 +326,138 @@ describe('AcpAntigravityProvider', () => {
     assert.equal(clientResponse.outcome.outcome, 'selected', 'auto-allow should select an option')
     assert.ok(clientResponse.outcome.optionId === 'allow' || clientResponse.outcome.optionId === 'allow_always',
       'auto-allow should pick allow or allow_always')
+    await run.dispose()
+  })
+
+  it('ask mode fails closed when no approval channel is available', async () => {
+    realCwd = await cwdPromise
+    const updates: AcpSessionUpdate[] = [
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } },
+    ] as AcpSessionUpdate[]
+    let permissionRequestId: number | null = null
+    // baseDeps provides NO approval channel → ask mode must deny (fail closed).
+    const { client, stdin } = scriptedClient(updates, { text: 'done', stopReason: 'end_turn' }, (id) => {
+      permissionRequestId = id
+    })
+    let clientResponse: any = null
+    let responseBuffer = ''
+    stdin.on('data', (chunk: Buffer) => {
+      responseBuffer += chunk.toString('utf8')
+      let nl: number
+      while ((nl = responseBuffer.indexOf('\n')) >= 0) {
+        const line = responseBuffer.slice(0, nl)
+        responseBuffer = responseBuffer.slice(nl + 1)
+        if (line.trim() === '') continue
+        try {
+          const msg = JSON.parse(line)
+          if (msg.id === permissionRequestId && msg.result) clientResponse = msg.result
+        } catch { /* not JSON */ }
+      }
+    })
+    const child = new FakeChild()
+    const provider = new AcpAntigravityProvider(
+      baseDeps(client, child),
+      baseConfig({ permissionMode: () => 'ask' }),
+    )
+
+    const run = await provider.start({ ...fakeRequest(), cwd: realCwd } as ResolvedSubagentStartRequest)
+    const result = await run.result
+    assert.equal(result.stopReason, 'completed')
+    assert.ok(permissionRequestId !== null, 'permission request should have been sent')
+    assert.ok(clientResponse !== null, 'client should have responded to permission request')
+    assert.equal(clientResponse.outcome.outcome, 'cancelled', 'ask mode with no approval channel must fail closed')
+    await run.dispose()
+  })
+
+  it('ask mode grants the single-use allow option when approval returns allowed-once', async () => {
+    realCwd = await cwdPromise
+    const updates: AcpSessionUpdate[] = [
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } },
+    ] as AcpSessionUpdate[]
+    let permissionRequestId: number | null = null
+    const { client, stdin } = scriptedClient(updates, { text: 'done', stopReason: 'end_turn' }, (id) => {
+      permissionRequestId = id
+    })
+    let clientResponse: any = null
+    let responseBuffer = ''
+    stdin.on('data', (chunk: Buffer) => {
+      responseBuffer += chunk.toString('utf8')
+      let nl: number
+      while ((nl = responseBuffer.indexOf('\n')) >= 0) {
+        const line = responseBuffer.slice(0, nl)
+        responseBuffer = responseBuffer.slice(nl + 1)
+        if (line.trim() === '') continue
+        try {
+          const msg = JSON.parse(line)
+          if (msg.id === permissionRequestId && msg.result) clientResponse = msg.result
+        } catch { /* not JSON */ }
+      }
+    })
+    const child = new FakeChild()
+    const deps = baseDeps(client, child, {
+      // Provide an approval channel that grants this one call.
+      approval: () => ({
+        request: async () => 'allowed-once' as const,
+      }),
+    })
+    const provider = new AcpAntigravityProvider(
+      deps,
+      baseConfig({ permissionMode: () => 'ask' }),
+    )
+
+    const run = await provider.start({ ...fakeRequest(), cwd: realCwd } as ResolvedSubagentStartRequest)
+    const result = await run.result
+    assert.equal(result.stopReason, 'completed')
+    assert.ok(permissionRequestId !== null, 'permission request should have been sent')
+    assert.ok(clientResponse !== null, 'client should have responded to permission request')
+    assert.equal(clientResponse.outcome.outcome, 'selected', 'ask mode with allowed-once must select an option')
+    // Must pick the single-use 'allow', never escalate to 'allow_always'.
+    assert.equal(clientResponse.outcome.optionId, 'allow', 'ask mode must not escalate to allow_always')
+    await run.dispose()
+  })
+
+  it('ask mode cancels when the user rejects the approval', async () => {
+    realCwd = await cwdPromise
+    const updates: AcpSessionUpdate[] = [
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } },
+    ] as AcpSessionUpdate[]
+    let permissionRequestId: number | null = null
+    const { client, stdin } = scriptedClient(updates, { text: 'done', stopReason: 'end_turn' }, (id) => {
+      permissionRequestId = id
+    })
+    let clientResponse: any = null
+    let responseBuffer = ''
+    stdin.on('data', (chunk: Buffer) => {
+      responseBuffer += chunk.toString('utf8')
+      let nl: number
+      while ((nl = responseBuffer.indexOf('\n')) >= 0) {
+        const line = responseBuffer.slice(0, nl)
+        responseBuffer = responseBuffer.slice(nl + 1)
+        if (line.trim() === '') continue
+        try {
+          const msg = JSON.parse(line)
+          if (msg.id === permissionRequestId && msg.result) clientResponse = msg.result
+        } catch { /* not JSON */ }
+      }
+    })
+    const child = new FakeChild()
+    const deps = baseDeps(client, child, {
+      // Approval channel that rejects.
+      approval: () => ({
+        request: async () => 'rejected' as const,
+      }),
+    })
+    const provider = new AcpAntigravityProvider(
+      deps,
+      baseConfig({ permissionMode: () => 'ask' }),
+    )
+
+    const run = await provider.start({ ...fakeRequest(), cwd: realCwd } as ResolvedSubagentStartRequest)
+    const result = await run.result
+    assert.equal(result.stopReason, 'completed')
+    assert.ok(permissionRequestId !== null, 'permission request should have been sent')
+    assert.ok(clientResponse !== null, 'client should have responded to permission request')
+    assert.equal(clientResponse.outcome.outcome, 'cancelled', 'ask mode with rejected approval must cancel')
     await run.dispose()
   })
 

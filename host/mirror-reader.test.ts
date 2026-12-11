@@ -361,16 +361,19 @@ describe('mirror-reader regression (C5 zstd, I4 fallback)', () => {
       JSON.stringify({ type: 'turn/start', data: { turn: 0 } }),
       JSON.stringify({ type: 'user/message', data: { content: [{ type: 'text', text: 'multi-frame test' }], source: { kind: 'user' } } }),
     ]
-    // Frame 2: assistant message + turn/end. The payload contains the zstd
-    // magic bytes (0x28 0xb5 0x2f 0xfd) so the scanner encounters a false
-    // positive at a non-boundary offset.
+    // Frame 2: assistant message + turn/end. A raw false-positive magic-byte
+    // sequence (0x28 0xb5 0x2f 0xfd) is appended between the frames so the
+    // scanner encounters the magic at a non-boundary offset; the scanner must
+    // skip the corrupt chunk and still decode both real frames.
     const frame2Lines = [
-      JSON.stringify({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'frame2 answer \x28\xb5\x2f\xfd' }], source: { provider: 'antigravity-agy', model: 'gemini-3.5-flash' } } } }),
+      JSON.stringify({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'frame2 answer' }], source: { provider: 'antigravity-agy', model: 'gemini-3.5-flash' } } } }),
       JSON.stringify({ type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } }),
     ]
     const f1 = zstdCompressSync(Buffer.from(frame1Lines.join('\n') + '\n', 'utf8'))
     const f2 = zstdCompressSync(Buffer.from(frame2Lines.join('\n') + '\n', 'utf8'))
-    const container = Buffer.concat([f1, f2])
+    // False-positive magic bytes inside a garbage chunk (not a real frame).
+    const falsePositive = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x00, 0x00])
+    const container = Buffer.concat([f1, falsePositive, f2])
     assert.ok(container.length > 8)
 
     const dir = await mkdtemp(join(tmpdir(), 'mirror-zstd-'))
