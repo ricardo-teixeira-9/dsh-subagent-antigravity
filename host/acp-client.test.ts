@@ -338,3 +338,75 @@ describe('AcpClient', () => {
     assert.equal(updates[0].sessionUpdate, 'plan')
   })
 })
+// ---------------------------------------------------------------------------
+// Regression tests for the round-2 review fixes (C3 close(), C4 markClosed(),
+// I1 printTimeoutMs:0 indefinite).
+// ---------------------------------------------------------------------------
+
+describe('AcpClient lifecycle regressions', () => {
+  let stdin: PassThrough, stdout: PassThrough, stderr: PassThrough
+
+  beforeEach(() => {
+    const s = makeStreams()
+    stdin = s.stdin; stdout = s.stdout; stderr = s.stderr
+  })
+
+  it('close() sends session/close before killing the process', async () => {
+    const client = new AcpClient({ stdin, stdout, stderr, requestTimeoutMs: 5000 })
+    const initPromise = client.initialize({ protocolVersion: 1 })
+    sendResponse(stdout, 1, { protocolVersion: 1 })
+    await initPromise
+
+    const createPromise = client.createSession('/tmp', [])
+    sendResponse(stdout, 2, { sessionId: 's-1' })
+    await createPromise
+
+    // close() should send session/close and wait up to 2s for the response.
+    // close() takes no sessionId — it closes the active session.
+    const closePromise = client.close()
+    // The server responds to session/close (request id 3).
+    sendResponse(stdout, 3, {})
+    await closePromise
+
+    // After close, the client is marked closed (isClosed is a getter).
+    assert.equal(client.isClosed, true)
+  })
+
+  it('markClosed() rejects pending requests and prevents new ones', async () => {
+    const client = new AcpClient({ stdin, stdout, stderr, requestTimeoutMs: 5000 })
+    const initPromise = client.initialize({ protocolVersion: 1 })
+    sendResponse(stdout, 1, { protocolVersion: 1 })
+    await initPromise
+
+    // Start a request that will never get a response.
+    // prompt(text, options?) — the first arg is the prompt text.
+    const promptPromise = client.prompt('hi', { sessionId: 's-1' })
+    // Simulate process death.
+    client.markClosed()
+
+    await assert.rejects(promptPromise, /closed/i)
+    await assert.rejects(client.prompt('again', { sessionId: 's-1' }), /closed/i)
+  })
+
+  it('printTimeoutMs:0 means no timer (indefinite)', async () => {
+    const client = new AcpClient({ stdin, stdout, stderr, requestTimeoutMs: 0 })
+    const initPromise = client.initialize({ protocolVersion: 1 })
+    sendResponse(stdout, 1, { protocolVersion: 1 })
+    await initPromise
+
+    // With timeoutMs:0 the request should NOT time out after 30s (or any
+    // short window). We verify by waiting 100ms — far less than any timer
+    // would fire — and confirming the request is still pending.
+    const promptPromise = client.prompt('long task', { sessionId: 's-1', timeoutMs: 0 })
+    await new Promise(r => setTimeout(r, 100))
+    // The promise should still be pending (not rejected).
+    let settled = false
+    promptPromise.then(() => { settled = true }).catch(() => { settled = true })
+    await new Promise(r => setTimeout(r, 50))
+    assert.equal(settled, false, 'request with timeoutMs:0 must not time out')
+
+    // Clean up.
+    client.markClosed()
+    await promptPromise.catch(() => {})
+  })
+})

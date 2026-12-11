@@ -296,7 +296,8 @@ export class AntigravityProvider implements SubagentProvider {
           stopReason: 'error' as const,
           diagnostic: 'Antigravity headless auto-denied a tool it needed (shell commands are soft-denied by default). '
             + 'Add scoped allow-rules under permissions.allow in ~/.gemini/antigravity-cli/settings.json '
-            + '(e.g. "command(git)"), or run the task in an interactive agy session. stderr: ' + denial,
+            + '(e.g. "command(git)"), set a per-use-case permission preset (workspace-readonly, workspace-git, full-auto), '
+            + 'or switch to ACP transport which handles permissions through the plugin. stderr: ' + denial,
         }
       }
       const parsed = parseEnvelope(stdout)

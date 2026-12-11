@@ -80,10 +80,10 @@ ckanner rejects Windows (POSIX process groups). If our plugin works on Windows, 
 
 - Pre-delegation quota gate — **done** (v0.4.0, the plugin's standout feature).
 - Use-case routing panel — **done** (v0.4.0).
-- Interactive ACP transport (Phase 1) — **done** (v0.5.0, branch `feat/interactive-acp-transport`).
+- Interactive ACP transport (Phase 1) — **done** (v0.6.0, branch `feat/interactive-acp-transport`).
   - ACP JSON-RPC 2.0 client over bidirectional stdio (`host/acp-client.ts`).
   - ACP provider implementing SubagentProvider (`host/acp-provider.ts`).
   - Transport switch in host config (`transport: "headless" | "acp"`).
   - Client panel shows ACP badge when active.
-  - 10 protocol tests covering initialize, session lifecycle, streaming, permissions.
+  - 91 tests covering protocol, mirror, presets, quota, and provider lifecycle.
   - Still TODO: per-session Git worktrees, native login helper, DSH conversation view integration.

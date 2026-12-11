@@ -31,6 +31,10 @@ import { SUBAGENT_DESCRIPTOR_VERSION } from '@deepseek-ai/dsh-subagent'
 import type { Logger } from '@deepseek-ai/cordis'
 import type { AcpSessionUpdate } from './acp-client.ts'
 
+/** Max accumulated chars (text + reasoning) per mirror turn. Bounds memory on
+ *  verbose turns; truncation is silent but the mirror still records the turn. */
+const MAX_MIRROR_CHARS = 16 * 1024 * 1024
+
 /** One ACP turn projected into the mirror, keyed by the runtime run id. */
 interface MirrorTurn {
   readonly session: Session
@@ -52,10 +56,13 @@ interface MirrorTurn {
   /** Whether the turn was opened but not yet closed. */
   opened: boolean
   closed: boolean
-  /** Accumulated assistant text across message chunks (final message body). */
+  /** Accumulated assistant text across message chunks (final message body).
+   *  Capped at maxMirrorChars to bound memory on verbose turns. */
   text: string[]
-  /** Accumulated reasoning across thought chunks. */
+  /** Accumulated reasoning across thought chunks. Capped at maxMirrorChars. */
   reasoning: string[]
+  /** Running char count across text + reasoning (shared cap budget). */
+  mirrorCharCount: number
   /** Last token-usage report from the agent, if any. */
   usage?: TokenUsage
   /** Provider/model id recorded on the assistant message source. */
@@ -151,6 +158,7 @@ export class SessionMirror {
       closed: false,
       text: [],
       reasoning: [],
+      mirrorCharCount: 0,
       ...(opts.model === '' ? {} : { model: opts.model }),
     }
 
@@ -197,14 +205,18 @@ export class SessionMirror {
     const turn = this.turns.get(runId)
     if (turn === undefined || turn.closed) return
     try {
+      const before = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount)).length
       this.foldUpdate(turn, update)
-      // Persist the new suffix (fire-and-forget; errors logged). The per-turn
-      // chain inside persistSuffix serializes concurrent calls.
-      void this.persistSuffix(turn).catch((err: unknown) => {
-        this.logger.warn(
-          `subagent-antigravity-acp: mirror persist failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
-        )
-      })
+      const after = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount)).length
+      // Only persist when the fold actually appended events. Chaining a
+      // no-op persist on every streamed chunk wastes a microtask + snapshot.
+      if (after > before) {
+        void this.persistSuffix(turn).catch((err: unknown) => {
+          this.logger.warn(
+            `subagent-antigravity-acp: mirror persist failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        })
+      }
     } catch (err) {
       // A single malformed update must not abort the stream; log and continue.
       this.logger.warn(
@@ -316,16 +328,37 @@ export class SessionMirror {
     switch (update.sessionUpdate) {
       case 'agent_message_chunk': {
         const content = update.content as { type?: string; text?: string } | undefined
-        if (content?.text) turn.text.push(content.text)
+        if (content?.text) {
+          // Cap accumulated text so a verbose turn cannot grow the buffer
+          // without bound (OOM risk). The cap is generous (16 MiB chars);
+          // truncation is logged implicitly via the foldMirror status.
+          const remaining = MAX_MIRROR_CHARS - turn.mirrorCharCount
+          if (remaining > 0) {
+            const text = content.text.slice(0, remaining)
+            turn.text.push(text)
+            turn.mirrorCharCount += text.length
+          }
+        }
         break
       }
       case 'agent_thought_chunk': {
         const content = update.content as { type?: string; text?: string } | undefined
-        if (content?.text) turn.reasoning.push(content.text)
+        if (content?.text) {
+          const remaining = MAX_MIRROR_CHARS - turn.mirrorCharCount
+          if (remaining > 0) {
+            const text = content.text.slice(0, remaining)
+            turn.reasoning.push(text)
+            turn.mirrorCharCount += text.length
+          }
+        }
         break
       }
       case 'tool_call': {
         const call = update as { toolCallId?: string; name?: string; title?: string; kind?: string; rawInput?: unknown; args?: unknown }
+        // Fallback id must be stable between tool_call and tool_call_update:
+        // use the open-count BEFORE insertion, not after (size increments on
+        // insert, so a later update would compute a different id and fail to
+        // match). A real toolCallId always wins.
         const rawId = call.toolCallId ?? `tool-${turn.openToolCalls.size}`
         const callId = rawId as unknown as ToolCallId
         const name = call.name ?? call.title ?? call.kind ?? 'tool'
@@ -340,21 +373,22 @@ export class SessionMirror {
         break
       }
       case 'tool_call_update': {
-        const call = update as { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string; rawInput?: unknown; args?: unknown; content?: unknown }
+        const call = update as { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string; rawInput?: unknown; args?: unknown; content?: unknown; rawOutput?: unknown }
         const rawId = call.toolCallId ?? `tool-${turn.openToolCalls.size}`
         const open = turn.openToolCalls.get(rawId)
         if (open === undefined) break
-        const status = call.status ?? 'completed'
-        // Only close the tool call on terminal statuses. Intermediate
-        // updates (pending, in_progress) are recorded but keep the call
-        // open so the final completed/failed result is captured.
-        const isTerminal = status === 'completed' || status === 'failed' || status === 'error'
+        // A status-less update is NOT terminal: treat it as an intermediate
+        // progress note and keep the call open so the final result is captured.
+        // Only explicit terminal statuses close the call.
+        const status = call.status
+        if (status === undefined) break
+        const isTerminal = status === 'completed' || status === 'failed' || status === 'error' || status === 'cancelled' || status === 'canceled'
         if (!isTerminal) {
           // Record the intermediate update as a progress note (optional)
           // but do NOT close the tool call.
           break
         }
-        const isError = status === 'failed' || status === 'error'
+        const isError = status === 'failed' || status === 'error' || status === 'cancelled' || status === 'canceled'
         session.append('tool/result', serializable({
           turn: turn.turn,
           step: turn.step,
@@ -435,21 +469,33 @@ function safeJson(value: unknown): string {
   }
 }
 
-/** Human-readable text for a tool result, from whatever the agent streamed. */
-function toolResultText(call: { content?: unknown; rawInput?: unknown; args?: unknown; status?: string }): string {
+/** Human-readable text for a tool result, from whatever the agent streamed.
+ *
+ *  Handles the ACP content shapes: a plain string, an array of blocks where
+ *  each block is either a string, a flat `{type:'text', text}`, or the nested
+ *  `{type:'content', content:{type:'text', text}}` form; plus a `rawOutput`
+ *  string fallback when no content blocks carry text.
+ */
+function toolResultText(call: { content?: unknown; rawOutput?: unknown; rawInput?: unknown; args?: unknown; status?: string }): string {
   const content = call.content
   if (typeof content === 'string') return content
   if (Array.isArray(content)) {
-    const parts = content
-      .map((block) => {
-        if (typeof block === 'string') return block
-        if (block && typeof block === 'object' && 'text' in block && typeof (block as { text?: unknown }).text === 'string') {
-          return (block as { text: string }).text
-        }
-        return ''
-      })
-      .filter((s) => s !== '')
+    const parts: string[] = []
+    for (const block of content) {
+      if (typeof block === 'string') { parts.push(block); continue }
+      if (block === null || typeof block !== 'object') continue
+      const b = block as Record<string, unknown>
+      // Flat text block: {type:'text', text:'...'}
+      if (typeof b.text === 'string') { parts.push(b.text); continue }
+      // Nested content block: {type:'content', content:{type:'text', text:'...'}}
+      const inner = b.content
+      if (inner !== null && typeof inner === 'object' && typeof (inner as { text?: unknown }).text === 'string') {
+        parts.push((inner as { text: string }).text)
+      }
+    }
     if (parts.length > 0) return parts.join('\n')
   }
+  // rawOutput fallback (string form).
+  if (typeof call.rawOutput === 'string' && call.rawOutput !== '') return call.rawOutput
   return `(${call.status ?? 'completed'})`
 }

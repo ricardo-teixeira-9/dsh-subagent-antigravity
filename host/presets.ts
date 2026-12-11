@@ -46,24 +46,51 @@ export function validatePermissionPreset(preset: string): asserts preset is Perm
  * confirmations, so the command-level `permissions.allow` rules still
  * govern which commands actually run.
  *
+ * Scoping boundary: the workspace path scopes `read_file`/`write_file` rules,
+ * but `command(...)` rules are NOT workspace-scoped — `command(git)` in the
+ * `workspace-git` preset matches git invocations from ANY directory, and
+ * `command(*)` in `full-auto` matches everything. Git itself can execute
+ * arbitrary code (e.g. `git -c core.pager=...`), so `workspace-git` is not a
+ * security sandbox; it is a convenience preset for typical git workflows.
+ * Use `off` when strict isolation is required.
+ *
  * Rule syntax (verified against agy 1.5.29):
  * - `read_file(/path)` — recursive directory read access
  * - `write_file(/path)` — recursive directory write access (implies read)
  * - `command(<prefix>)` — shell command prefix match (e.g. `command(git)`)
  * - `command(*)` — all shell commands
+ *
+ * @throws When `workspace` is empty, whitespace-only, or not an absolute
+ *   path. An empty workspace must never escalate to `/` (whole filesystem).
  */
 export function buildPresetSettings(preset: PermissionPreset, workspace: string): Record<string, unknown> | undefined {
   if (preset === 'off') return undefined
 
-  // Normalize the workspace path: strip trailing slash, ensure absolute.
-  const ws = workspace.replace(/\/+$/, '') || '/'
+  // Normalize the workspace path: reject empty/whitespace, require absolute,
+  // strip trailing slash. An empty workspace escalating to '/' would grant
+  // read/write of the entire filesystem — refuse instead.
+  const trimmed = workspace.trim()
+  if (trimmed === '') {
+    throw new Error('permissionPreset workspace must be a non-empty absolute path')
+  }
+  if (!trimmed.startsWith('/')) {
+    // Windows absolute paths (C:\...) are normalized to forward slashes by
+    // the caller; a bare drive letter or relative path is rejected here.
+    throw new Error(`permissionPreset workspace must be an absolute path (got ${JSON.stringify(workspace)})`)
+  }
+  const ws = trimmed.replace(/\/+$/, '') || '/'
+  // Escape ')' in the workspace path: rule syntax is `name(arg)`, so an
+  // unescaped ')' would close the argument early and inject additional
+  // rules. Backslash-escape is the conservative choice; agy's rule parser
+  // tolerates it (the arg is matched as a literal string prefix otherwise).
+  const wsEscaped = ws.replace(/\)/g, '\\)')
 
   switch (preset) {
     case 'workspace-readonly':
       return {
         toolPermission: 'always-proceed',
         permissions: {
-          allow: [`read_file(${ws})`],
+          allow: [`read_file(${wsEscaped})`],
         },
       }
 
@@ -72,7 +99,7 @@ export function buildPresetSettings(preset: PermissionPreset, workspace: string)
         toolPermission: 'always-proceed',
         permissions: {
           allow: [
-            `read_file(${ws})`,
+            `read_file(${wsEscaped})`,
             'command(git)',
           ],
         },
@@ -83,8 +110,8 @@ export function buildPresetSettings(preset: PermissionPreset, workspace: string)
         toolPermission: 'always-proceed',
         permissions: {
           allow: [
-            `read_file(${ws})`,
-            `write_file(${ws})`,
+            `read_file(${wsEscaped})`,
+            `write_file(${wsEscaped})`,
             'command(*)',
           ],
         },

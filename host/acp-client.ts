@@ -9,7 +9,6 @@
  */
 import type { Writable, Readable } from 'node:stream';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 
 // ─── Protocol types ──────────────────────────────────────────────────────────
 
@@ -140,10 +139,13 @@ export interface AcpClientOptions {
   stdout: Readable;
   /** Stderr readable stream from the child process (for diagnostics). */
   stderr?: Readable;
-  /** Timeout for RPC requests in ms. Default: 30000. */
+  /** Timeout for RPC requests in ms. Default: 30000. 0 waits indefinitely. */
   requestTimeoutMs?: number;
   /** Grace period for process termination in ms. Default: 5000. */
   graceMs?: number;
+  /** Max accumulated chars in prompt() before truncation. Default: 16 MiB chars.
+   *  Transport-level safety net against unbounded buffer growth on verbose turns. */
+  maxPromptChars?: number;
   /** Callback when the process exits unexpectedly. */
   onExit?: (code: number | null, signal: string | null) => void;
 }
@@ -164,6 +166,7 @@ export class AcpClient {
   private readonly stderr: Readable | undefined;
   private readonly requestTimeoutMs: number;
   private readonly graceMs: number;
+  private readonly maxPromptChars: number;
   private readonly onExit: ((code: number | null, signal: string | null) => void) | undefined;
 
   private nextId = 1;
@@ -175,6 +178,9 @@ export class AcpClient {
 
   private buffer = '';
   private closed = false;
+  /** True while close() is in flight: new external requests are blocked, but
+   *  the internal session/close RPC is still allowed through. */
+  private closing = false;
   private readonly notificationHandlers: AcpNotificationHandler[] = [];
   private readonly sessionUpdateHandlers: AcpSessionUpdateHandler[] = [];
   private permissionHandler: AcpPermissionHandler | null = null;
@@ -194,6 +200,7 @@ export class AcpClient {
     this.stderr = options.stderr;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
     this.graceMs = options.graceMs ?? 5_000;
+    this.maxPromptChars = options.maxPromptChars ?? 16 * 1024 * 1024;
     this.onExit = options.onExit;
 
     // Start reading stdout for JSON-RPC messages
@@ -212,14 +219,14 @@ export class AcpClient {
   // ─── Public API ────────────────────────────────────────────────────────────
 
   /** Send an `initialize` request and negotiate protocol capabilities. */
-  async initialize(clientCapabilities?: Record<string, unknown>): Promise<AcpInitializeResult> {
+  async initialize(clientCapabilities?: Record<string, unknown>, options?: { timeoutMs?: number }): Promise<AcpInitializeResult> {
     const result = await this.request<AcpInitializeResult>('initialize', {
       protocolVersion: 1,
       clientCapabilities: clientCapabilities ?? {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
       },
-    });
+    }, options?.timeoutMs);
 
     if (result.protocolVersion !== 1) {
       throw new AcpError(
@@ -239,6 +246,7 @@ export class AcpClient {
     cwd: string,
     mcpServers?: unknown[],
     modelOptions?: { model?: string; effort?: string },
+    options?: { timeoutMs?: number },
   ): Promise<AcpSessionInfo> {
     const params: Record<string, unknown> = {
       cwd,
@@ -246,7 +254,7 @@ export class AcpClient {
     };
     if (modelOptions?.model) params.model = modelOptions.model;
     if (modelOptions?.effort) params.effort = modelOptions.effort;
-    const result = await this.request<AcpSessionInfo>('session/new', params);
+    const result = await this.request<AcpSessionInfo>('session/new', params, options?.timeoutMs);
     this.activeSessionId = result.sessionId;
     return result;
   }
@@ -257,6 +265,7 @@ export class AcpClient {
     cwd: string,
     mcpServers?: unknown[],
     modelOptions?: { model?: string; effort?: string },
+    options?: { timeoutMs?: number },
   ): Promise<AcpSessionInfo> {
     const params: Record<string, unknown> = {
       sessionId,
@@ -265,7 +274,7 @@ export class AcpClient {
     };
     if (modelOptions?.model) params.model = modelOptions.model;
     if (modelOptions?.effort) params.effort = modelOptions.effort;
-    const result = await this.request<AcpSessionInfo>('session/load', params);
+    const result = await this.request<AcpSessionInfo>('session/load', params, options?.timeoutMs);
     this.activeSessionId = sessionId;
     return result;
   }
@@ -295,6 +304,11 @@ export class AcpClient {
 
     const timeoutMs = options?.timeoutMs ?? this.requestTimeoutMs;
     const chunks: string[] = [];
+    // Cap the accumulated text so a verbose agent cannot grow this buffer
+    // without bound (OOM risk on long turns). The provider's own maxOutputBytes
+    // cap governs the returned output; this is a transport-level safety net.
+    const maxChars = this.maxPromptChars;
+    let charCount = 0;
 
     // Register a temporary handler to collect streaming updates for THIS
     // session only. Without the sessionId filter, updates from concurrent
@@ -303,8 +317,11 @@ export class AcpClient {
       if (update.sessionId !== undefined && update.sessionId !== sessionId) return;
       if (update.sessionUpdate === 'agent_message_chunk') {
         const content = update.content as { type?: string; text?: string } | undefined;
-        if (content?.text) {
-          chunks.push(content.text);
+        if (content?.text && charCount < maxChars) {
+          const remaining = maxChars - charCount;
+          const text = content.text.slice(0, remaining);
+          chunks.push(text);
+          charCount += text.length;
         }
       }
       // Forward to caller's handler if provided
@@ -344,7 +361,9 @@ export class AcpClient {
     const sid = sessionId ?? this.activeSessionId;
     if (!sid) return;
     try {
-      await this.request('session/close', { sessionId: sid }, options?.timeoutMs);
+      // allowWhileClosing: the internal close() path sets `closing` before
+      // calling this, so the session/close RPC must be allowed through.
+      await this.request('session/close', { sessionId: sid }, options?.timeoutMs, true);
     } catch {
       // Session might already be closed — not fatal
     }
@@ -377,25 +396,28 @@ export class AcpClient {
   }
 
   /**
-   * Gracefully close the connection: mark closed immediately to reject new
-   * requests, then close the active session (with a short timeout so we
-   * never hang for the full requestTimeoutMs), and finally signal the
-   * process to exit.
+   * Gracefully close the connection: block new external requests, send
+   * session/close (with a short timeout so we never hang for the full
+   * requestTimeoutMs), reject pending requests, and signal the process to
+   * exit.
+   *
+   * Uses a `closing` flag so the internal session/close RPC can still be
+   * transmitted while external callers are rejected — without it, marking
+   * `closed` first would make `request()` reject the session/close before
+   * it is ever written to stdin.
    */
   async close(): Promise<void> {
     if (this.closed) return;
+    this.closing = true;
 
-    // Mark closed FIRST so no new requests can be issued while we're shutting
-    // down. The closeSession call below uses a dedicated short timeout so it
-    // cannot hang for the full requestTimeoutMs (1 hour by default).
-    this.closed = true;
-
-    // Best-effort session close with a short timeout.
+    // Best-effort session close with a short timeout. The `closing` flag
+    // lets this internal request through while external ones are blocked.
     if (this.activeSessionId) {
       await this.closeSession(undefined, { timeoutMs: 2000 }).catch(() => {});
     }
 
-    // Reject all pending requests
+    // Now fully closed: reject all pending requests and end stdin.
+    this.closed = true;
     for (const [id, entry] of this.pending) {
       clearTimeout(entry.timer);
       entry.reject(new AcpProcessError('Client closed', null, null));
@@ -429,9 +451,13 @@ export class AcpClient {
 
   // ─── Internal: JSON-RPC transport ──────────────────────────────────────────
 
-  /** Send a JSON-RPC request and wait for the matching response. */
-  private request<T>(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<T> {
-    if (this.closed) {
+  /** Send a JSON-RPC request and wait for the matching response.
+   *
+   *  `allowWhileClosing` lets internal shutdown RPCs (session/close) through
+   *  while external callers are blocked during close().
+   */
+  private request<T>(method: string, params?: Record<string, unknown>, timeoutMs?: number, allowWhileClosing = false): Promise<T> {
+    if (this.closed || (this.closing && !allowWhileClosing)) {
       return Promise.reject(new AcpProcessError('Client is closed', null, null));
     }
 
@@ -439,10 +465,17 @@ export class AcpClient {
     const message: AcpJsonRpcRequest = { jsonrpc: '2.0', id, method, params };
 
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new AcpError(`Request timed out: ${method} (id=${id})`, -32000));
-      }, timeoutMs ?? this.requestTimeoutMs);
+      // timeoutMs === 0 (or Infinity) means "wait indefinitely" — no timer.
+      const effectiveTimeout = timeoutMs ?? this.requestTimeoutMs;
+      let timer: ReturnType<typeof setTimeout>;
+      if (effectiveTimeout > 0 && Number.isFinite(effectiveTimeout)) {
+        timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new AcpError(`Request timed out: ${method} (id=${id})`, -32000));
+        }, effectiveTimeout);
+      } else {
+        timer = null as unknown as ReturnType<typeof setTimeout>;
+      }
 
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
 
@@ -452,7 +485,7 @@ export class AcpClient {
 
   /** Send a JSON-RPC notification (no response expected). */
   private notify(method: string, params?: Record<string, unknown>): void {
-    if (this.closed) return;
+    if (this.closed || this.closing) return;
     const message: AcpJsonRpcNotification = { jsonrpc: '2.0', method, params };
     this.writeLine(message);
   }
@@ -547,8 +580,14 @@ export class AcpClient {
 
     // Handle session/update specifically
     if (method === 'session/update') {
+      // The ACP spec puts sessionId on params, not params.update. Propagate it
+      // so prompt()'s per-session filter works for concurrent sessions.
       const update = params?.update as AcpSessionUpdate | undefined;
       if (update) {
+        const paramsSessionId = (params as Record<string, unknown>)?.sessionId as string | undefined
+        if (paramsSessionId !== undefined && update.sessionId === undefined) {
+          update.sessionId = paramsSessionId
+        }
         for (const handler of this.sessionUpdateHandlers) {
           try { handler(update); } catch { /* handler error */ }
         }
@@ -566,7 +605,12 @@ export class AcpClient {
         let result: { outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } };
         if (this.permissionHandler) {
           const handlerResult = await this.permissionHandler(permissionReq);
-          if (handlerResult && handlerResult.optionId) {
+          // Re-check closed after the async handler resolves: the process may
+          // have died while we were prompting the user. Writing to a dead
+          // stdin would throw; instead, treat as cancelled.
+          if (this.closed || this.closing) {
+            result = { outcome: { outcome: 'cancelled' } };
+          } else if (handlerResult && handlerResult.optionId) {
             result = { outcome: { outcome: 'selected', optionId: handlerResult.optionId } };
           } else {
             result = { outcome: { outcome: 'cancelled' } };

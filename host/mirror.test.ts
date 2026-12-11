@@ -243,3 +243,81 @@ describe('SessionMirror', () => {
     assert.ok(types.includes('turn/end'))
   })
 })
+
+// ---------------------------------------------------------------------------
+// Regression tests for the round-2 review fixes (I2, I8).
+// ---------------------------------------------------------------------------
+
+describe('SessionMirror tool_call_update semantics (I2 regression)', () => {
+  it('keeps the tool call open on a status-less update (not terminal)', async () => {
+    const store = new FakeSessionStore()
+    const mirror = new SessionMirror(store as unknown as SessionStore, fakeLogger)
+    await mirror.open('run-r1', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'p' })
+    mirror.update('run-r1', { sessionUpdate: 'tool_call', toolCallId: 'tc-1', name: 'read_file' })
+    // Status-less update: intermediate progress, must NOT close the call.
+    mirror.update('run-r1', { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', content: [{ type: 'text', text: 'partial' }] })
+    // Now the terminal update closes it.
+    mirror.update('run-r1', { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed', content: [{ type: 'text', text: 'done' }] })
+    await mirror.close('run-r1', { kind: 'completed' })
+
+    const session = store.get('run-r1' as unknown as SessionId)!
+    const results = (session.snapshotEvents() as readonly SessionEvent[]).filter((e) => e.type === 'tool/result')
+    // Exactly ONE tool/result: the status-less update did not close it.
+    assert.equal(results.length, 1)
+  })
+
+  it('treats cancelled/canceled as terminal error results', async () => {
+    const store = new FakeSessionStore()
+    const mirror = new SessionMirror(store as unknown as SessionStore, fakeLogger)
+    await mirror.open('run-r2', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'p' })
+    mirror.update('run-r2', { sessionUpdate: 'tool_call', toolCallId: 'tc-2', name: 'shell' })
+    mirror.update('run-r2', { sessionUpdate: 'tool_call_update', toolCallId: 'tc-2', status: 'cancelled' })
+    await mirror.close('run-r2', { kind: 'completed' })
+
+    const session = store.get('run-r2' as unknown as SessionId)!
+    const toolResult = findEvent(session, 'tool/result')
+    assert.ok(toolResult)
+    const rd = (toolResult as unknown as { data: { message: { isError?: boolean } } }).data
+    assert.equal(rd.message.isError, true)
+  })
+
+  it('extracts nested content blocks and rawOutput in toolResultText', async () => {
+    const store = new FakeSessionStore()
+    const mirror = new SessionMirror(store as unknown as SessionStore, fakeLogger)
+    await mirror.open('run-r3', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'p' })
+    mirror.update('run-r3', { sessionUpdate: 'tool_call', toolCallId: 'tc-3', name: 'x' })
+    // Nested ACP content form: {type:'content', content:{type:'text', text:'...'}}
+    mirror.update('run-r3', {
+      sessionUpdate: 'tool_call_update', toolCallId: 'tc-3', status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'nested result' } }],
+    })
+    await mirror.close('run-r3', { kind: 'completed' })
+
+    const session = store.get('run-r3' as unknown as SessionId)!
+    const toolResult = findEvent(session, 'tool/result')
+    const rd = (toolResult as unknown as { data: { message: { content: Array<{ type: string; text: string }> } } }).data
+    const text = rd.message.content.find((b) => b.type === 'text')?.text
+    assert.equal(text, 'nested result')
+  })
+
+  it('caps accumulated mirror text at MAX_MIRROR_CHARS', async () => {
+    const store = new FakeSessionStore()
+    const mirror = new SessionMirror(store as unknown as SessionStore, fakeLogger)
+    await mirror.open('run-r4', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'p' })
+    // Feed more than the 16 MiB cap in chunks.
+    const chunk = 'x'.repeat(1024 * 1024) // 1 MiB
+    for (let i = 0; i < 20; i++) {
+      mirror.update('run-r4', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } })
+    }
+    await mirror.close('run-r4', { kind: 'completed' })
+
+    const session = store.get('run-r4' as unknown as SessionId)!
+    const assistant = findEvent(session, 'assistant/message')
+    assert.ok(assistant)
+    const data = (assistant as unknown as { data: { message: { content: Array<{ type: string; text: string }> } } }).data
+    const text = data.message.content.find((b) => b.type === 'text')?.text ?? ''
+    // The accumulated text must be capped near 16 MiB, not 20 MiB.
+    assert.ok(text.length <= 16 * 1024 * 1024, `text length ${text.length} exceeds cap`)
+    assert.ok(text.length > 15 * 1024 * 1024, `text length ${text.length} suspiciously small`)
+  })
+})

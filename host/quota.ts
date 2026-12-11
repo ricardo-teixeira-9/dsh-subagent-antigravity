@@ -311,14 +311,19 @@ export class QuotaGate {
     try {
       // Race the probe against the delegation signal so a cancelled start
       // unblocks immediately without aborting the shared probe for callers
-      // still waiting on the same in-flight run.
-      groups = await Promise.race([
-        this.probe(),
-        new Promise<never>((_, reject) => {
-          if (request.signal.aborted) { reject(request.signal.reason); return }
-          request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true })
-        }),
-      ])
+      // still waiting on the same in-flight run. The abort listener is
+      // removed when the probe settles normally so it does not leak.
+      let onAbort: (() => void) | undefined
+      const abortPromise = new Promise<never>((_, reject) => {
+        if (request.signal.aborted) { reject(request.signal.reason); return }
+        onAbort = () => reject(request.signal.reason)
+        request.signal.addEventListener('abort', onAbort, { once: true })
+      })
+      try {
+        groups = await Promise.race([this.probe(), abortPromise])
+      } finally {
+        if (onAbort !== undefined) request.signal.removeEventListener('abort', onAbort)
+      }
     } catch (error) {
       // The probe itself failed: let the delegation start; `agy` reports
       // any real quota or authentication problem through its own envelope.

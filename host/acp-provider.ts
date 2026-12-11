@@ -13,9 +13,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand'
-import type { AssistantStreamRecord, TokenUsage } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import type { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { Logger } from '@deepseek-ai/cordis'
 import {
@@ -38,8 +36,12 @@ import { AcpClient, AcpError, type AcpSessionUpdate, type AcpUsageUpdate } from 
 const DIAGNOSTIC_LIMIT = 4_096
 
 function clip(text: string): string {
-  if (text.length <= DIAGNOSTIC_LIMIT) return text
-  return text.slice(0, DIAGNOSTIC_LIMIT) + '\n[truncated]'
+  const bytes = Buffer.byteLength(text, 'utf8')
+  if (bytes <= DIAGNOSTIC_LIMIT) return text
+  // Slice by character count that fits within the byte limit (approximate:
+  // worst case 4 bytes/char, but most text is 1-3 bytes/char).
+  const maxChars = Math.floor(DIAGNOSTIC_LIMIT / 4)
+  return text.slice(0, maxChars) + '\n[truncated]'
 }
 
 // ─── Dependency / config shapes ──────────────────────────────────────────────
@@ -245,18 +247,26 @@ export class AcpAntigravityProvider implements SubagentProvider {
     // the approval channel is unavailable).
     const resolvePermission = async (req: {
       toolCall: { name?: string; title?: string; kind?: string; args?: unknown }
-      options: Array<{ optionId: string; name: string; kind?: string }>
+      options?: Array<{ optionId: string; name: string; kind?: string }>
     }): Promise<{ optionId: string } | null> => {
+      // Guard against a malformed request with no options: fail closed.
+      const options = req.options ?? []
+      if (options.length === 0) return null
+
       // In 'ask' mode, only allow the single-use 'allow' option (not
       // 'allow_always'), because the user is approving this one call — not
       // granting a permanent rule. In 'auto-allow' mode, pick the first
       // allow option (prefer 'allow' over 'allow_always' for least privilege).
-      const allowOnce = req.options.find(o => o.optionId === 'allow' || o.kind === 'allow_once')
-      const allowAlways = req.options.find(o => o.optionId === 'allow_always' || o.kind === 'allow_always')
-      const allowAny = allowOnce ?? allowAlways ?? req.options.find(o => o.kind?.startsWith('allow') || o.optionId === 'allow')
+      const allowOnce = options.find(o => o.optionId === 'allow' || o.kind === 'allow_once')
+      const allowAlways = options.find(o => o.optionId === 'allow_always' || o.kind === 'allow_always')
+      const allowAny = allowOnce ?? allowAlways ?? options.find(o => o.kind?.startsWith('allow') || o.optionId === 'allow')
       const mode = this.config.permissionMode()
       if (mode === 'auto-deny') return null
       if (mode === 'ask') {
+        // Fail closed when no single-use allow option is available: never
+        // escalate to allow_always in ask mode, and never prompt the user
+        // when we cannot honour their approval.
+        if (allowOnce === undefined) return null
         const approval = this.deps.approval?.()
         if (approval === undefined) return null // fail closed: no channel
         const toolLabel = req.toolCall.name ?? req.toolCall.title ?? 'unknown tool'
@@ -325,6 +335,10 @@ export class AcpAntigravityProvider implements SubagentProvider {
     const thoughts: string[] = []
     let lastUsage: AcpUsageUpdate | null = null
     let byteCount = 0
+    // Reserve budget for agent_message_chunk so a verbose thought stream
+    // cannot exhaust maxOutputBytes and drop the final answer text. The
+    // reserve is half the cap; thoughts consume only the non-reserved share.
+    const messageReserve = Math.floor(this.config.maxOutputBytes / 2)
 
     const formatToolLine = (call: { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string }): string => {
       const label = call.name ?? call.title ?? call.kind ?? 'unknown'
@@ -346,17 +360,21 @@ export class AcpAntigravityProvider implements SubagentProvider {
             const remaining = this.config.maxOutputBytes - byteCount
             const text = content.text.slice(0, remaining)
             outputChunks.push(text)
-            byteCount += text.length
+            byteCount += Buffer.byteLength(text, 'utf8')
           }
           break
         }
         case 'agent_thought_chunk': {
+          // Thoughts consume only the non-reserved share of the budget: the
+          // reserve stays available for agent_message_chunk so the final
+          // answer is never dropped by a verbose thought stream.
+          if (byteCount >= this.config.maxOutputBytes - messageReserve) break
           const content = update.content as { type?: string; text?: string } | undefined
           if (content?.text) {
-            const remaining = this.config.maxOutputBytes - byteCount
+            const remaining = this.config.maxOutputBytes - messageReserve - byteCount
             const text = content.text.slice(0, remaining)
             thoughts.push(text)
-            byteCount += text.length
+            byteCount += Buffer.byteLength(text, 'utf8')
           }
           break
         }
@@ -402,24 +420,36 @@ export class AcpAntigravityProvider implements SubagentProvider {
         })
       }
       try {
-        // 1. Initialize
-        await client.initialize()
+        // 1. Initialize — short timeout: a hung handshake must not block for
+        // the full printTimeoutMs (which may be 1 hour or indefinite).
+        await client.initialize(undefined, { timeoutMs: 10_000 })
 
-        // 2. Create session — model/effort are session/new params, not CLI flags
+        // 2. Create session — model/effort are session/new params, not CLI flags.
+        // Short timeout for the same reason as initialize.
+        // NOTE: the per-use-case `mode` (accept-edits etc.) is a headless-CLI
+        // concept; `agy acp` has no mode flag and ACP permissions flow through
+        // the permissionMode config instead. The resolved `mode` is recorded on
+        // the mirror header for visibility but does not alter ACP behaviour.
         const session = await client.createSession(cwd, [], {
           ...(model === '' ? {} : { model }),
           ...(effort === '' ? {} : { effort }),
-        })
+        }, { timeoutMs: 30_000 })
 
-        // 3. Send prompt and wait for the turn-complete response
+        // 3. Send prompt and wait for the turn-complete response.
+        // printTimeoutMs === 0 means "wait indefinitely": pass 0 through so
+        // AcpClient.request() skips the timer entirely (the constructor's
+        // requestTimeoutMs also accepts 0 for the same semantics).
         const turn = await client.prompt(prompt, {
           sessionId: session.sessionId,
-          timeoutMs: this.config.printTimeoutMs === 0 ? undefined : this.config.printTimeoutMs,
+          timeoutMs: this.config.printTimeoutMs,
           onUpdate: update => { /* already handled via onSessionUpdate above */ void update },
         })
 
-        // 4. Close session
-        await client.closeSession(session.sessionId).catch(() => {})
+        // 4. Close session — short timeout so a hung session/close can't
+        // block shutdown for the full printTimeoutMs (which may be 1 hour or
+        // indefinite). The client.close() below also sends session/close with
+        // a 2 s timeout, but doing it here first keeps the happy path fast.
+        await client.closeSession(session.sessionId, { timeoutMs: 2_000 }).catch(() => {})
 
         if (cancelled || request.signal.aborted) {
           await mirror?.close(runId, { kind: 'aborted' })

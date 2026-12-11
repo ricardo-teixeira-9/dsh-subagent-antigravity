@@ -342,13 +342,6 @@ const strictMirrorStepList = () => ({
   jsonSchema: { type: 'array' as const, items: { type: 'object' as const, additionalProperties: true } },
 })
 
-const strictDiagnostics = () => ({
-  mode: 'strict' as const,
-  typeSymbol: `${PACKAGE}#MirrorDiagnostics`,
-  create: () => z.record(z.string(), z.unknown()),
-  jsonSchema: { type: 'object' as const, additionalProperties: true },
-})
-
 const setQuotaConfigInputSchema = () => z.object({
   enabled: z.boolean().optional(),
   thresholdPercent: z.number().optional(),
@@ -435,13 +428,6 @@ const CONTRIBUTION = createTypertRemoteInfo({
       invocation: { kind: 'direct' },
       parameters: [param('sessionId', strictString())],
       result: strictMirrorStepList(),
-    },
-    'antigravityUseCases/mirrorDiagnostics': {
-      service: SERVICE,
-      description: 'Report cold-read service resolution and corpus counts for delegation debugging.',
-      invocation: { kind: 'direct' },
-      parameters: [param('parentSessionId', strictString())],
-      result: strictDiagnostics(),
     },
     'antigravityUseCases/setQuotaConfig': {
       service: SERVICE,
@@ -544,6 +530,10 @@ export function apply(ctx: ClientContext): void {
       configThresholdHelp: 'A bucket\u2019s usage is a percentage 0–100. When any bucket reaches this percentage, delegations ask for permission.',
       configCacheTtl: 'Probe cache lifetime (ms)',
       configCacheTtlHelp: 'How long a quota probe result is reused before probing again (minimum 1000 ms).',
+      configPermissionMode: 'ACP permission mode',
+      configPermissionModeHelp: 'How the ACP transport answers the agent\u2019s tool-permission prompts: auto-allow (default), auto-deny, or ask (raises an approval card per prompt).',
+      configPermissionPreset: 'Headless permission preset',
+      configPermissionPresetHelp: 'Workspace permission preset applied to headless delegations: off (default), workspace-readonly (read_file of the child cwd), workspace-git (read_file + command(git)), or full-auto (read/write + all commands).',
       configSave: 'Save settings',
       configSaving: 'Saving…',
       configSaved: 'Settings saved.',
@@ -666,7 +656,6 @@ export function apply(ctx: ClientContext): void {
     locale: NS,
     inject: () => ({
       mirrorsForSession: (parentSessionId: string) => call<MirrorRun[]>('mirrorsForSession', parentSessionId),
-      mirrorDiagnostics: (parentSessionId?: string) => call<Record<string, unknown>>('mirrorDiagnostics', parentSessionId),
     }),
   }, DelegationFooterButton)), 'antigravity-use-cases: delegation footer button')
 }
@@ -700,16 +689,23 @@ interface QuotaApi {
   setPermissionPreset(input: { preset: string; expectedRevision?: number }): Promise<{ ok: true; value: { ok: true; revision: number } | { ok: false; error: string } } | { ok: false; error: string }>
 }
 
+/** The panel's full RPC surface (quota/transport/preset + use-case CRUD). */
+interface UseCasePanelApi extends QuotaApi {
+  list(): Promise<{ ok: true; value: UseCase[] } | { ok: false; error: string }>
+  models(): Promise<{ ok: true; value: AgyModelFamily[] } | { ok: false; error: string }>
+  create(input: UseCaseInput): Promise<{ ok: true; value: UseCase } | { ok: false; error: string }>
+  update(update: UseCaseUpdate): Promise<{ ok: true; value: UseCase } | { ok: false; error: string }>
+  delete(id: string): Promise<{ ok: true; value: boolean } | { ok: false; error: string }>
+}
+
 function UseCasePanel(props: Record<string, unknown>) {
   const { createElement: h } = React
   const t = (props.t as (key: string) => string) ?? ((key: string) => key)
-  const api = props as unknown as QuotaApi & {
-    list(): Promise<{ ok: true; value: UseCase[] } | { ok: false; error: string }>
-    models(): Promise<{ ok: true; value: AgyModelFamily[] } | { ok: false; error: string }>
-    create(input: UseCaseInput): Promise<{ ok: true; value: UseCase } | { ok: false; error: string }>
-    update(update: UseCaseUpdate): Promise<{ ok: true; value: UseCase } | { ok: false; error: string }>
-    delete(id: string): Promise<{ ok: true; value: boolean } | { ok: false; error: string }>
-  }
+  // Stable api object: the slot passes a fresh `props` object on every parent
+  // re-render, so depending on `api` directly would re-create `refresh` (and
+  // re-fetch) on every render. Memoize the cast once; the underlying `call`
+  // function is stable for the slot's lifetime.
+  const api = React.useMemo(() => props as unknown as UseCasePanelApi, [])
   const [state, setState] = React.useState<{ status: 'loading' | 'ready' | 'error'; items: UseCase[]; families: AgyModelFamily[]; error?: string }>({ status: 'loading', items: [], families: [] })
   const [quota, setQuota] = React.useState<QuotaStatus | null>(null)
   const [transportMode, setTransportMode] = React.useState<string>('headless')
@@ -811,11 +807,17 @@ function QuotaConfigPage(props: { t: (key: string) => string; form: ConfigPageFo
   const enabled = typeof value?.quotaCheckEnabled === 'boolean' ? value.quotaCheckEnabled : false
   const thresholdRaw = typeof value?.quotaUsageThresholdPercent === 'number' ? value.quotaUsageThresholdPercent : 80
   const ttlRaw = typeof value?.quotaCacheTtlMs === 'number' ? value.quotaCacheTtlMs : 60000
+  // ACP permission mode + headless permission preset (exposed for the first
+  // time so the user can tune them from the panel without editing YAML).
+  const permissionModeRaw = typeof value?.permissionMode === 'string' ? value.permissionMode : 'auto-allow'
+  const permissionPresetRaw = typeof value?.permissionPreset === 'string' ? value.permissionPreset : 'off'
   // Draft state, seeded from the live document and re-seeded whenever the
   // host pushes a new revision (external saves, reloads).
   const [enabledDraft, setEnabledDraft] = React.useState(enabled)
   const [thresholdDraft, setThresholdDraft] = React.useState(String(thresholdRaw))
   const [ttlDraft, setTtlDraft] = React.useState(String(ttlRaw))
+  const [permissionModeDraft, setPermissionModeDraft] = React.useState(permissionModeRaw)
+  const [permissionPresetDraft, setPermissionPresetDraft] = React.useState(permissionPresetRaw)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
   const [saved, setSaved] = React.useState(false)
@@ -824,6 +826,8 @@ function QuotaConfigPage(props: { t: (key: string) => string; form: ConfigPageFo
     setEnabledDraft(typeof value?.quotaCheckEnabled === 'boolean' ? value.quotaCheckEnabled : false)
     setThresholdDraft(String(typeof value?.quotaUsageThresholdPercent === 'number' ? value.quotaUsageThresholdPercent : 80))
     setTtlDraft(String(typeof value?.quotaCacheTtlMs === 'number' ? value.quotaCacheTtlMs : 60000))
+    setPermissionModeDraft(typeof value?.permissionMode === 'string' ? value.permissionMode : 'auto-allow')
+    setPermissionPresetDraft(typeof value?.permissionPreset === 'string' ? value.permissionPreset : 'off')
     setError(null)
     setSaved(false)
   }, [revision])
@@ -844,6 +848,8 @@ function QuotaConfigPage(props: { t: (key: string) => string; form: ConfigPageFo
       { op: 'set', path: ['quotaCheckEnabled'], value: enabledDraft },
       { op: 'set', path: ['quotaUsageThresholdPercent'], value: threshold },
       { op: 'set', path: ['quotaCacheTtlMs'], value: ttl },
+      { op: 'set', path: ['permissionMode'], value: permissionModeDraft },
+      { op: 'set', path: ['permissionPreset'], value: permissionPresetDraft },
     ], revision)
     setBusy(false)
     if (ok) setSaved(true)
@@ -874,6 +880,27 @@ function QuotaConfigPage(props: { t: (key: string) => string; form: ConfigPageFo
         onChange: (event: { target: { value: string } }) => { setTtlDraft(event.target.value); setSaved(false) },
       }),
       h('span', { style: helpStyle }, t('configCacheTtlHelp'))),
+    h('label', { style: labelStyle }, t('configPermissionMode'),
+      h('select', {
+        style: inputStyle, value: permissionModeDraft, disabled: !state.writable,
+        onChange: (event: { target: { value: string } }) => { setPermissionModeDraft(event.target.value); setSaved(false) },
+      },
+        h('option', { value: 'auto-allow' }, 'auto-allow'),
+        h('option', { value: 'auto-deny' }, 'auto-deny'),
+        h('option', { value: 'ask' }, 'ask'),
+      ),
+      h('span', { style: helpStyle }, t('configPermissionModeHelp'))),
+    h('label', { style: labelStyle }, t('configPermissionPreset'),
+      h('select', {
+        style: inputStyle, value: permissionPresetDraft, disabled: !state.writable,
+        onChange: (event: { target: { value: string } }) => { setPermissionPresetDraft(event.target.value); setSaved(false) },
+      },
+        h('option', { value: 'off' }, 'off'),
+        h('option', { value: 'workspace-readonly' }, 'workspace-readonly'),
+        h('option', { value: 'workspace-git' }, 'workspace-git'),
+        h('option', { value: 'full-auto' }, 'full-auto'),
+      ),
+      h('span', { style: helpStyle }, t('configPermissionPresetHelp'))),
     !state.writable ? h('p', { style: warningStyle }, t('configReadOnly')) : null,
     error !== null ? h('p', { style: errorStyle }, error) : null,
     saved ? h('p', { style: mutedStyle }, t('configSaved')) : null,
@@ -1171,12 +1198,13 @@ function DelegationFooterButton(props: Record<string, unknown>) {
   const t = (props.t as (key: string) => string) ?? ((key: string) => key)
   const api = props as unknown as {
     mirrorsForSession(parentSessionId: string): Promise<{ ok: true; value: MirrorRun[] } | { ok: false; error: string }>
-    mirrorDiagnostics(parentSessionId?: string): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; error: string }>
   }
   const [open, setOpen] = React.useState(false)
   const [state, setState] = React.useState<{ status: 'loading' | 'ready' | 'error'; runs: MirrorRun[]; error?: string }>({ status: 'loading', runs: [] })
   const [expandedId, setExpandedId] = React.useState<string | null>(null)
-  const [expandedSteps, setExpandedSteps] = React.useState<Set<number>>(new Set())
+  // Keyed by `${run.sessionId}:${step.index}` so two runs with the same step
+  // index don't share expansion state.
+  const [expandedSteps, setExpandedSteps] = React.useState<Set<string>>(new Set())
 
   // The footer slot is {kind:'list', scope:'session'} so the renderer passes
   // sessionId as a prop. We use it to scope the delegation list.
@@ -1190,9 +1218,14 @@ function DelegationFooterButton(props: Record<string, unknown>) {
     mirrorsForSession: (id: string) => api.mirrorsForSession(id),
   }), [])
 
+  // Guard against a stale response overwriting fresh state when the session
+  // changes mid-flight: capture the sessionId at call time and ignore the
+  // result if it no longer matches.
   const refresh = React.useCallback(async () => {
     if (!sessionId) { setState({ status: 'ready', runs: [] }); return }
-    const result = await stableApi.mirrorsForSession(sessionId)
+    const requestedSession = sessionId
+    const result = await stableApi.mirrorsForSession(requestedSession)
+    if (requestedSession !== sessionId) return // stale: session changed mid-flight
     if (!result.ok) { setState({ status: 'error', runs: [], error: result.error }); return }
     setState({ status: 'ready', runs: result.value })
   }, [stableApi, sessionId])
@@ -1212,14 +1245,17 @@ function DelegationFooterButton(props: Record<string, unknown>) {
   // Stop pointer events from bubbling to the document so the parent
   // CatalogDropdown's click-outside handler does not close the dropdown
   // (which would unmount this component and close the modal).
-  // Attach in bubble phase on the modal overlay instead of capture on
-  // document, so pointer events inside the modal still work normally.
+  // Attach in bubble phase on the modal wrapper (which contains BOTH the
+  // backdrop and the window), so pointer events anywhere inside the modal
+  // — including clicks on the window itself — are stopped before reaching
+  // the document. Capture-phase on document would block all pointer events
+  // page-wide; bubble-phase on the wrapper only affects modal interactions.
   React.useEffect(() => {
     if (!open) return
     const stopBubble = (event: Event) => { event.stopPropagation() }
-    const overlay = document.getElementById('antigravity-delegations-overlay')
-    if (overlay) overlay.addEventListener('pointerdown', stopBubble)
-    return () => overlay?.removeEventListener('pointerdown', stopBubble)
+    const wrapper = document.getElementById('antigravity-delegations-wrapper')
+    if (wrapper) wrapper.addEventListener('pointerdown', stopBubble)
+    return () => wrapper?.removeEventListener('pointerdown', stopBubble)
   }, [open])
 
   const statusLabel = (status: string): string => {
@@ -1267,7 +1303,13 @@ function DelegationFooterButton(props: Record<string, unknown>) {
     // Portal the modal into document.body (React keeps the event bubbling
     // through this component's tree, so onClose/refresh handlers still work,
     // but the DOM never passes through the footer slot's clipped subtree).
-    open ? createPortal(h(React.Fragment, null,
+    // The wrapper div contains BOTH the backdrop and the window, so the
+    // pointerdown bubble handler on the wrapper stops propagation for all
+    // modal interactions (including clicks inside the window itself).
+    open ? createPortal(h('div', {
+      id: 'antigravity-delegations-wrapper',
+      style: { position: 'fixed', inset: 0, zIndex: 9999 },
+    },
       h('div', { id: 'antigravity-delegations-overlay', style: overlayStyle }),
       h('div', { style: windowStyle },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
@@ -1295,13 +1337,18 @@ function DelegationFooterButton(props: Record<string, unknown>) {
                         run.model !== undefined ? ` · ${run.model}` : '',
                       ),
                     ),
+                    // Status badge lives in the header row, right-aligned.
+                    h('span', { style: mirrorStatusStyle(run.status) }, statusLabel(run.status)),
                   ),
                   expandedId === run.sessionId
                     ? h('div', { style: mirrorStepsStyle },
                         run.steps.length === 0 ? h('p', { style: mutedStyle }, '—')
                           : run.steps.map(step => {
                             const isLong = (step.text?.length ?? 0) > 300
-                            const isExpanded = expandedSteps.has(step.index)
+                            // Key expansion state by run+index so two runs with
+                            // the same step index don't share expansion state.
+                            const stepKey = `${run.sessionId}:${step.index}`
+                            const isExpanded = expandedSteps.has(stepKey)
                             const displayText = isLong && !isExpanded
                               ? step.text!.slice(0, 300) + '…'
                               : step.text
@@ -1316,8 +1363,8 @@ function DelegationFooterButton(props: Record<string, unknown>) {
                                 style: { ...buttonStyle, padding: '2px 6px', fontSize: 11, marginLeft: 6, flexShrink: 0 },
                                 onClick: () => {
                                   const next = new Set(expandedSteps)
-                                  if (isExpanded) next.delete(step.index)
-                                  else next.add(step.index)
+                                  if (isExpanded) next.delete(stepKey)
+                                  else next.add(stepKey)
                                   setExpandedSteps(next)
                                 },
                               }, isExpanded ? 'collapse' : 'expand') : null,
@@ -1325,7 +1372,6 @@ function DelegationFooterButton(props: Record<string, unknown>) {
                           }),
                       )
                     : null,
-                  h('span', { style: mirrorStatusStyle(run.status) }, statusLabel(run.status)),
                 )),
               ),
         h('div', { style: { display: 'flex', justifyContent: 'flex-end', paddingTop: 4 } },

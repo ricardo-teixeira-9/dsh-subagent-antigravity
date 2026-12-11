@@ -62,9 +62,12 @@ declare module '@deepseek-ai/cordis' {
         }
       }
     }
-    /** The durable session store (dsh-session), used to mirror ACP runs. */
+    /** The durable session store (dsh-session), used to mirror ACP runs.
+     *  Optional: the mirror degrades gracefully when the session store is
+     *  not composed (no live-session folding, cold reads only). */
     sessions: SessionStore
-    /** The durable session persistence service (dsh-session-persistence), used to persist mirror sessions. */
+    /** The durable session persistence service (dsh-session-persistence), used to persist mirror sessions.
+     *  Optional: consumed via ctx.get() with graceful degradation. */
     sessionPersistence: SessionPersistence
     /** The Antigravity use-case catalog service. */
     antigravityUseCases: AntigravityUseCasesService
@@ -178,7 +181,7 @@ class DelegatingProvider implements SubagentProvider {
  * Host service for the Antigravity use-case catalog and delegation provider.
  */
 export class AntigravityUseCasesService extends TypertRemoteService {
-  static inject = ['subagents', 'subprocess', 'storageDomain', 'sessions', 'sessionPersistence', 'sessionQuery']
+  static inject = ['subagents', 'subprocess', 'storageDomain']
 
   static Config: z<{
     providerName?: string; command?: string; mode?: string; model?: string; effort?: string
@@ -342,7 +345,6 @@ export class AntigravityUseCasesService extends TypertRemoteService {
                 cwd: opts.cwd,
                 stdio: ['pipe', 'pipe', 'pipe'],
                 env: opts.env,
-                signal: opts.signal,
               })
               // Prevent unhandled 'error' events from crashing the process.
               child.on('error', () => { /* client handles cleanup */ })
@@ -351,10 +353,13 @@ export class AntigravityUseCasesService extends TypertRemoteService {
                 stdin: child.stdin!,
                 stdout: child.stdout!,
                 stderr: child.stderr!,
-                requestTimeoutMs: acpConfig.printTimeoutMs === 0 ? undefined : acpConfig.printTimeoutMs,
+                requestTimeoutMs: acpConfig.printTimeoutMs,
                 graceMs: acpConfig.graceMs,
               })
-              child.on('exit', () => { /* client handles cleanup */ })
+              // 'close' (not 'exit'): Node emits 'exit' before buffered stdout
+              // drains; 'close' fires after all stdio streams finish, so
+              // markClosed() won't discard a final batch of notifications.
+              child.on('close', () => { client.markClosed() })
               return { process: child, client }
             },
           },
@@ -476,52 +481,6 @@ export class AntigravityUseCasesService extends TypertRemoteService {
   @Remote('mirrors')
   async mirrors(): Promise<readonly MirrorRun[]> {
     return listMirrorRuns(this.ctx.sessions, this.ctx.get('sessionQuery') as SessionQueryEngine | undefined, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, this.ctx.logger?.('subagent-antigravity-acp'))
-  }
-
-  /**
-   * Diagnostic: report exactly what the cold-read path sees, so an empty
-   * delegation panel can be told apart from a broken reader. Returns the
-   * resolved-service flags, the corpus listing size, and how many entries
-   * match the subagent/parent filter — never throws.
-   */
-  @Remote('mirrorDiagnostics')
-  async mirrorDiagnostics(parentSessionId?: string): Promise<Record<string, unknown>> {
-    const query = this.ctx.get('sessionQuery') as SessionQueryEngine | undefined
-    const persistence = this.ctx.get('sessionPersistence') as SessionPersistence | undefined
-    const out: Record<string, unknown> = {
-      hasSessionQuery: query !== undefined,
-      hasSessionPersistence: persistence !== undefined,
-      liveSessions: this.ctx.sessions.list().length,
-    }
-    if (query !== undefined) {
-      try {
-        const records = await query.listSessions()
-        out.corpusCount = records.length
-        const subagents = records.filter(r => r.header.origin === 'subagent')
-        out.subagentCount = subagents.length
-        if (parentSessionId !== undefined) {
-          const matching = subagents.filter(r => r.header.parentSession === parentSessionId)
-          out.matchingParentCount = matching.length
-        }
-        out.sampleHeaders = records.slice(0, 5).map(r => ({
-          id: r.header.id, origin: r.header.origin ?? null,
-          parentSession: r.header.parentSession ?? null, live: r.live,
-        }))
-      } catch (error) {
-        out.corpusError = error instanceof Error ? error.message : String(error)
-      }
-    }
-    if (persistence !== undefined) {
-      try {
-        const snapshots = await persistence.list()
-        out.persistenceCount = snapshots.length
-        const subagents = snapshots.filter(s => (s.header as { origin?: string }).origin === 'subagent')
-        out.persistenceSubagentCount = subagents.length
-      } catch (error) {
-        out.persistenceError = error instanceof Error ? error.message : String(error)
-      }
-    }
-    return out
   }
 
   /** List ACP mirror runs delegated from one parent session (footer window). */

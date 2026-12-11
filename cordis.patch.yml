@@ -33,10 +33,10 @@
         # call, fail-closed when the approval channel is unavailable).
         permissionMode: auto-allow
         # Permission preset (headless transport only): workspace permission
-        # preset applied to each delegation. One of 'off', 'read-only',
+        # preset applied to each delegation. One of 'off', 'workspace-readonly',
         # 'workspace-git', 'full-auto'. Empty string inherits the plugin-level
         # default. Per-use-case presets override this when set on the use case.
-        permissionPreset: ''
+        permissionPreset: off
         # Pre-delegation quota gate: before each delegation, probe `agy usage`
         # and, when any quota bucket's usage is at or above the threshold
         # percent, ask the user for one-shot permission (Allow/Reject card)

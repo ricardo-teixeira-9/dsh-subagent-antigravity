@@ -69,15 +69,19 @@ const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
  * (each frame is self-contained), then concatenates them into a single
  * `.jsonl.zstd` artifact. Node's one-shot `zstdDecompress` only decodes the
  * FIRST frame, silently hiding every subsequent event. This scanner finds
- * each frame's magic bytes, decompresses each frame slice independently,
- * and concatenates the plaintext lines.
+ * each frame's magic bytes, decompresses `[magic_k, end-of-buffer)` for each
+ * candidate, and concatenates the plaintext lines.
  *
  * Strategy: collect every offset where the 4-byte zstd magic appears, then
- * decompress the slice `[magic_k, magic_{k+1})` for each candidate. Node's
- * `zstdDecompressSync` stops at the first frame boundary, so trailing bytes
- * from the next frame are harmless — the output is exactly frame k's
- * plaintext. A false-positive magic inside compressed data is astronomically
- * unlikely and, if it occurs, yields a decompression error that is skipped.
+ * decompress `raw.subarray(offsets[k])` — i.e. from frame k's magic to the
+ * end of the buffer. Node's `zstdDecompressSync` stops at the end of the
+ * first valid frame and IGNORES trailing bytes, so the output is exactly
+ * frame k's plaintext. This is robust against false-positive magic bytes
+ * inside compressed payload: slicing `[magic_k, magic_{k+1})` would
+ * truncate frame k when the next magic is not a real frame boundary (it
+ * occurs inside frame k's compressed data), and a truncated frame either
+ * yields partial plaintext or throws (silently dropping the frame).
+ * Decompressing to end-of-buffer never truncates a real frame.
  */
 function decodeZstdContainer(raw: Buffer): string {
   const offsets: number[] = []
@@ -97,9 +101,12 @@ function decodeZstdContainer(raw: Buffer): string {
   const chunks: string[] = []
   for (let k = 0; k < offsets.length; k++) {
     const start = offsets[k]
-    const end = k + 1 < offsets.length ? offsets[k + 1] : raw.length
     try {
-      chunks.push(zstdDecompressSync(raw.subarray(start, end)).toString('utf8'))
+      // Decompress from this frame's magic to end-of-buffer. zstdDecompressSync
+      // stops at the first frame boundary and ignores trailing bytes, so the
+      // result is exactly frame k's plaintext — even when a later offset is a
+      // false positive inside frame k's compressed payload.
+      chunks.push(zstdDecompressSync(raw.subarray(start)).toString('utf8'))
     } catch {
       // Corrupt or false-positive frame: skip it, keep going.
     }
@@ -109,8 +116,10 @@ function decodeZstdContainer(raw: Buffer): string {
 
 /**
  * Read a session log artifact (`.jsonl.zstd` or plaintext `.jsonl`) into
- * decoded text. Decompression is async via Node's built-in `node:zlib`
- * `zstdDecompress` — no external binary, no event-loop blocking.
+ * decoded text. Decompression uses Node's built-in `node:zlib`
+ * `zstdDecompressSync` — no external binary required. The file read itself
+ * is async; the synchronous decompression runs on the event loop but is
+ * bounded by the artifact size (session logs are typically < 1 MB).
  *
  * Detection is by magic bytes first, `.zstd` extension second: the
  * persistence layer reports `kind: 'jsonl'` for both compressed and
@@ -219,6 +228,11 @@ export async function listMirrorRuns(
         runs.push(run)
         seen.add(run.sessionId)
       }
+      // Mark EVERY live session as seen — even non-ACP ones — so the cold
+      // passes below never re-list/re-decompress artifacts that are already
+      // in memory. Without this, non-ACP subagent sessions are re-scanned
+      // from disk on every listMirrorRuns call.
+      seen.add(String(session.header.id))
     } catch (error) {
       logger?.warn(
         `subagent-antigravity-acp: mirror read failed for ${String(session.header.id)}: ${error instanceof Error ? error.message : String(error)}`,
@@ -232,6 +246,21 @@ export async function listMirrorRuns(
   if (query !== undefined) {
     try {
       const records = await query.listSessions()
+      // Hoist the persistence snapshot list out of the per-record loop: the
+      // in-loop catch would otherwise call persistence.list() once per
+      // rejected session (O(N²) disk scans). One list up front, reused by all
+      // fallback lookups.
+      let fallbackSnapshots: readonly { header: { id: unknown }; location?: unknown }[] | undefined
+      const loadFallbackSnapshots = async () => {
+        if (fallbackSnapshots !== undefined) return fallbackSnapshots
+        if (persistence === undefined) return undefined
+        try {
+          fallbackSnapshots = await persistence.list()
+        } catch {
+          fallbackSnapshots = undefined
+        }
+        return fallbackSnapshots
+      }
       for (const record of records) {
         const header = record.header
         if (seen.has(header.id)) continue
@@ -252,12 +281,12 @@ export async function listMirrorRuns(
           // back to the raw persistence reader, which is lenient and uses the
           // multi-frame zstd decoder.
           let fellBack = false
-          if (persistence !== undefined) {
+          const snapshots = await loadFallbackSnapshots()
+          if (snapshots !== undefined) {
             try {
-              const snapshots = await persistence.list()
               const snap = snapshots.find(s => s.header.id === header.id)
               if (snap !== undefined) {
-                const events = await readColdEvents(snap.location, String(header.id), logger)
+                const events = await readColdEvents(snap.location as { kind: string; path?: string } | undefined, String(header.id), logger)
                 if (events !== undefined) {
                   const run = foldMirror(header, events)
                   if (run !== undefined) { runs.push(run); seen.add(header.id); fellBack = true }
@@ -348,8 +377,11 @@ export async function readMirrorRun(
     }
   }
 
-  // Raw persistence fallback (when no sessionQuery engine is composed).
-  if (query === undefined && persistence !== undefined) {
+  // Raw persistence fallback (ungated by `query === undefined`): the query
+  // engine can reject a session (format validation failure, read error) even
+  // when the raw artifact is decodable by the lenient reader. Without this
+  // fallback, sessionQuery-rejected sessions would be invisible.
+  if (persistence !== undefined) {
     try {
       const snapshots = await persistence.list()
       const snap = snapshots.find(s => s.header.id === sessionId)
