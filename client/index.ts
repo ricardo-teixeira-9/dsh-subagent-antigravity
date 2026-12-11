@@ -305,6 +305,13 @@ const strictMirrorStepList = () => ({
   jsonSchema: { type: 'array' as const, items: { type: 'object' as const, additionalProperties: true } },
 })
 
+const strictDiagnostics = () => ({
+  mode: 'strict' as const,
+  typeSymbol: `${PACKAGE}#MirrorDiagnostics`,
+  create: () => z.record(z.string(), z.unknown()),
+  jsonSchema: { type: 'object' as const, additionalProperties: true },
+})
+
 const setQuotaConfigInputSchema = () => z.object({
   enabled: z.boolean().optional(),
   thresholdPercent: z.number().optional(),
@@ -384,6 +391,13 @@ const CONTRIBUTION = createTypertRemoteInfo({
       invocation: { kind: 'direct' },
       parameters: [param('sessionId', strictString())],
       result: strictMirrorStepList(),
+    },
+    'antigravityUseCases/mirrorDiagnostics': {
+      service: SERVICE,
+      description: 'Report cold-read service resolution and corpus counts for delegation debugging.',
+      invocation: { kind: 'direct' },
+      parameters: [param('parentSessionId', strictString())],
+      result: strictDiagnostics(),
     },
     'antigravityUseCases/setQuotaConfig': {
       service: SERVICE,
@@ -586,6 +600,7 @@ export function apply(ctx: ClientContext): void {
     locale: NS,
     inject: () => ({
       mirrorsForSession: (parentSessionId: string) => call<MirrorRun[]>('mirrorsForSession', parentSessionId),
+      mirrorDiagnostics: (parentSessionId?: string) => call<Record<string, unknown>>('mirrorDiagnostics', parentSessionId),
     }),
   }, DelegationFooterButton)), 'antigravity-use-cases: delegation footer button')
 }
@@ -1078,9 +1093,11 @@ function DelegationFooterButton(props: Record<string, unknown>) {
   const t = (props.t as (key: string) => string) ?? ((key: string) => key)
   const api = props as unknown as {
     mirrorsForSession(parentSessionId: string): Promise<{ ok: true; value: MirrorRun[] } | { ok: false; error: string }>
+    mirrorDiagnostics(parentSessionId?: string): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; error: string }>
   }
   const [open, setOpen] = React.useState(false)
   const [state, setState] = React.useState<{ status: 'loading' | 'ready' | 'error'; runs: MirrorRun[]; error?: string }>({ status: 'loading', runs: [] })
+  const [diag, setDiag] = React.useState<Record<string, unknown> | null>(null)
   const [expandedId, setExpandedId] = React.useState<string | null>(null)
 
   // The footer slot is {kind:'list', scope:'session'} so the renderer passes
@@ -1100,6 +1117,10 @@ function DelegationFooterButton(props: Record<string, unknown>) {
     const result = await stableApi.mirrorsForSession(sessionId)
     if (!result.ok) { setState({ status: 'error', runs: [], error: result.error }); return }
     setState({ status: 'ready', runs: result.value })
+    // TEMP DIAGNOSTIC: fetch the cold-read state alongside the list so an
+    // empty panel can be told apart from a broken reader.
+    const diagnostics = await stableApi.mirrorDiagnostics(sessionId)
+    setDiag(diagnostics.ok ? diagnostics.value : { error: diagnostics.error })
   }, [stableApi, sessionId])
 
   // Fetch only when the window opens; the explicit Refresh button drives
@@ -1187,20 +1208,32 @@ function DelegationFooterButton(props: Record<string, unknown>) {
                         run.model !== undefined ? ` · ${run.model}` : '',
                       ),
                     ),
-                    h('span', { style: mirrorStatusStyle(run.status) }, statusLabel(run.status)),
                   ),
-                  expandedId === run.sessionId ? h('div', { style: mirrorStepsStyle },
-                    run.steps.length === 0 ? h('p', { style: mutedStyle }, '—')
-                      : run.steps.map(step => h('div', { key: step.index, style: mirrorStepStyle },
-                        h('span', { style: mirrorStepKindStyle }, stepLabel(step.kind)),
-                        step.name !== undefined ? h('span', { style: mirrorStepNameStyle }, step.name) : null,
-                        step.text !== undefined ? h('span', {
-                          style: step.isError === true ? mirrorStepErrorTextStyle : mirrorStepTextStyle,
-                        }, step.text) : null,
-                      )),
-                  ) : null,
+                  expandedId === run.sessionId
+                    ? h('div', { style: mirrorStepsStyle },
+                        run.steps.length === 0 ? h('p', { style: mutedStyle }, '—')
+                          : run.steps.map(step => h('div', { key: step.index, style: mirrorStepStyle },
+                            h('span', { style: mirrorStepKindStyle }, stepLabel(step.kind)),
+                            step.name !== undefined ? h('span', { style: mirrorStepNameStyle }, step.name) : null,
+                            step.text !== undefined ? h('span', {
+                              style: step.isError === true ? mirrorStepErrorTextStyle : mirrorStepTextStyle,
+                            }, step.text) : null,
+                          )),
+                      )
+                    : null,
+                  h('span', { style: mirrorStatusStyle(run.status) }, statusLabel(run.status)),
                 )),
               ),
+        // TEMP DIAGNOSTIC: surface the cold-read state so an empty panel can
+        // be told apart from a broken reader. Remove once the bug is found.
+        diag !== null
+          ? h('details', { style: { marginTop: 12, fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' } },
+              h('summary', { style: { cursor: 'pointer' } }, 'diagnostics'),
+              h('pre', { style: { whiteSpace: 'pre-wrap', wordBreak: 'break-all', marginTop: 6 } },
+                JSON.stringify(diag, null, 2),
+              ),
+            )
+          : null,
         h('div', { style: { display: 'flex', justifyContent: 'flex-end', paddingTop: 4 } },
           h('button', {
             type: 'button',
