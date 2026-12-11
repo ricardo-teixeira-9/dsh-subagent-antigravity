@@ -27,6 +27,16 @@
         # ACP enables streaming updates, multi-turn sessions, and native
         # permission prompts. Defaults to 'headless'.
         transport: headless
+        # Permission mode (ACP transport only): 'auto-allow' (approve every
+        # tool permission automatically, default), 'auto-deny' (reject every
+        # tool permission), or 'ask' (raise a DSH approval card for each tool
+        # call, fail-closed when the approval channel is unavailable).
+        permissionMode: auto-allow
+        # Permission preset (headless transport only): workspace permission
+        # preset applied to each delegation. One of 'off', 'read-only',
+        # 'workspace-git', 'full-auto'. Empty string inherits the plugin-level
+        # default. Per-use-case presets override this when set on the use case.
+        permissionPreset: ''
         # Pre-delegation quota gate: before each delegation, probe `agy usage`
         # and, when any quota bucket's usage is at or above the threshold
         # percent, ask the user for one-shot permission (Allow/Reject card)

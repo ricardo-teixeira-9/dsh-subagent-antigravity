@@ -178,6 +178,10 @@ export class SessionMirror {
       // Persist the initial events.
       await this.persistSuffix(turn)
     } catch (err) {
+      // Clean up the persistence handle on error to avoid leaking it.
+      if (handle !== undefined) {
+        try { await handle.close() } catch { /* best-effort cleanup */ }
+      }
       this.logger.warn(
         `subagent-antigravity-acp: mirror open failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
       )
@@ -341,6 +345,15 @@ export class SessionMirror {
         const open = turn.openToolCalls.get(rawId)
         if (open === undefined) break
         const status = call.status ?? 'completed'
+        // Only close the tool call on terminal statuses. Intermediate
+        // updates (pending, in_progress) are recorded but keep the call
+        // open so the final completed/failed result is captured.
+        const isTerminal = status === 'completed' || status === 'failed' || status === 'error'
+        if (!isTerminal) {
+          // Record the intermediate update as a progress note (optional)
+          // but do NOT close the tool call.
+          break
+        }
         const isError = status === 'failed' || status === 'error'
         session.append('tool/result', serializable({
           turn: turn.turn,

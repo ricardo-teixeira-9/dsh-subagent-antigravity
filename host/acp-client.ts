@@ -296,8 +296,11 @@ export class AcpClient {
     const timeoutMs = options?.timeoutMs ?? this.requestTimeoutMs;
     const chunks: string[] = [];
 
-    // Register a temporary handler to collect streaming updates
+    // Register a temporary handler to collect streaming updates for THIS
+    // session only. Without the sessionId filter, updates from concurrent
+    // sessions would be mixed into this turn's text.
     const handler = (update: AcpSessionUpdate): void => {
+      if (update.sessionId !== undefined && update.sessionId !== sessionId) return;
       if (update.sessionUpdate === 'agent_message_chunk') {
         const content = update.content as { type?: string; text?: string } | undefined;
         if (content?.text) {
@@ -337,11 +340,11 @@ export class AcpClient {
   }
 
   /** Close a session via `session/close`. */
-  async closeSession(sessionId?: string): Promise<void> {
+  async closeSession(sessionId?: string, options?: { timeoutMs?: number }): Promise<void> {
     const sid = sessionId ?? this.activeSessionId;
     if (!sid) return;
     try {
-      await this.request('session/close', { sessionId: sid });
+      await this.request('session/close', { sessionId: sid }, options?.timeoutMs);
     } catch {
       // Session might already be closed — not fatal
     }
@@ -374,19 +377,23 @@ export class AcpClient {
   }
 
   /**
-   * Gracefully close the connection: close the active session, then
-   * signal the process to exit.
+   * Gracefully close the connection: mark closed immediately to reject new
+   * requests, then close the active session (with a short timeout so we
+   * never hang for the full requestTimeoutMs), and finally signal the
+   * process to exit.
    */
   async close(): Promise<void> {
     if (this.closed) return;
 
-    // Close the session BEFORE marking closed so the session/close
-    // request is not rejected by the closed guard.
-    if (this.activeSessionId) {
-      await this.closeSession().catch(() => {});
-    }
-
+    // Mark closed FIRST so no new requests can be issued while we're shutting
+    // down. The closeSession call below uses a dedicated short timeout so it
+    // cannot hang for the full requestTimeoutMs (1 hour by default).
     this.closed = true;
+
+    // Best-effort session close with a short timeout.
+    if (this.activeSessionId) {
+      await this.closeSession(undefined, { timeoutMs: 2000 }).catch(() => {});
+    }
 
     // Reject all pending requests
     for (const [id, entry] of this.pending) {
@@ -402,6 +409,22 @@ export class AcpClient {
   /** Whether the client has been closed. */
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  /**
+   * Mark the client as closed without performing the full close sequence.
+   * Used when the underlying process exits unexpectedly — rejects pending
+   * requests and prevents new ones, but does not attempt session/close or
+   * stdin.end() since the process is already gone.
+   */
+  markClosed(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const [id, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new AcpProcessError('Client closed', null, null));
+    }
+    this.pending.clear();
   }
 
   // ─── Internal: JSON-RPC transport ──────────────────────────────────────────
@@ -461,7 +484,12 @@ export class AcpClient {
 
       let message: AcpMessage;
       try {
-        message = JSON.parse(line) as AcpMessage;
+        const parsed = JSON.parse(line);
+        if (parsed === null || typeof parsed !== 'object') {
+          // Not a valid JSON-RPC message — skip
+          continue;
+        }
+        message = parsed as AcpMessage;
       } catch {
         // Not valid JSON — skip (might be a log line)
         continue;
@@ -635,8 +663,8 @@ export function spawnAcpProcess(options: AcpClientSpawnOptions): {
   });
 
   // Report actual exit
-  child.on('exit', (code, signal) => {
-    client['closed'] = true;
+  child.on('exit', () => {
+    client.markClosed();
   });
 
   return { client, process: child };

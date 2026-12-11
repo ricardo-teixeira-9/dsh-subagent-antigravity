@@ -27,7 +27,7 @@ import { QuotaGate, type QuotaGateConfig, type QuotaStatus } from './quota.ts'
 import { useCaseDomain } from './domain.ts'
 import { listMirrorRuns, readMirrorRun, type MirrorRun, type MirrorStep } from './mirror-reader.ts'
 import { EFFORT_LEVELS, AGY_MODES, type AgyModelFamily, type UseCase, type UseCaseInput, type UseCaseUpdate } from './types.ts'
-import { PERMISSION_PRESETS, validatePermissionPreset, type PermissionPreset } from './presets.ts'
+import { PERMISSION_PRESETS, type PermissionPreset } from './presets.ts'
 import type { SubagentProvider, SubagentRun, ResolvedSubagentStartRequest } from '@deepseek-ai/dsh-subagent'
 import { NO_START_CAPABILITIES } from '@deepseek-ai/dsh-subagent'
 
@@ -123,6 +123,12 @@ function validateEffort(effort: string): void {
 function validateMode(mode: string): void {
   if (mode !== '' && !(AGY_MODES as readonly string[]).includes(mode)) {
     throw invalid(`mode must be one of ${AGY_MODES.join(', ')} or empty`)
+  }
+}
+
+function validatePreset(preset: string): void {
+  if (preset !== '' && !PERMISSION_PRESETS.includes(preset as PermissionPreset)) {
+    throw invalid(`permissionPreset must be one of ${PERMISSION_PRESETS.join(', ')} or empty`)
   }
 }
 
@@ -338,11 +344,14 @@ export class AntigravityUseCasesService extends TypertRemoteService {
                 env: opts.env,
                 signal: opts.signal,
               })
+              // Prevent unhandled 'error' events from crashing the process.
+              child.on('error', () => { /* client handles cleanup */ })
+              child.stdin!.on('error', () => { /* EPIPE when child exits; safe to ignore */ })
               const client = new AcpClient({
                 stdin: child.stdin!,
                 stdout: child.stdout!,
                 stderr: child.stderr!,
-                requestTimeoutMs: acpConfig.printTimeoutMs || 30_000,
+                requestTimeoutMs: acpConfig.printTimeoutMs === 0 ? undefined : acpConfig.printTimeoutMs,
                 graceMs: acpConfig.graceMs,
               })
               child.on('exit', () => { /* client handles cleanup */ })
@@ -474,10 +483,6 @@ export class AntigravityUseCasesService extends TypertRemoteService {
    * delegation panel can be told apart from a broken reader. Returns the
    * resolved-service flags, the corpus listing size, and how many entries
    * match the subagent/parent filter — never throws.
-   *
-   * TEMP: also traces the fold for each matching session (descriptor event
-   * presence, event counts, fold outcome) and writes the whole payload to
-   * /tmp/antigravity-mirror-diag.json so it can be read without a screenshot.
    */
   @Remote('mirrorDiagnostics')
   async mirrorDiagnostics(parentSessionId?: string): Promise<Record<string, unknown>> {
@@ -497,43 +502,6 @@ export class AntigravityUseCasesService extends TypertRemoteService {
         if (parentSessionId !== undefined) {
           const matching = subagents.filter(r => r.header.parentSession === parentSessionId)
           out.matchingParentCount = matching.length
-          // TEMP: trace the fold for each matching session.
-          const traces: Array<Record<string, unknown>> = []
-          for (const record of matching) {
-            const trace: Record<string, unknown> = {
-              id: String(record.header.id),
-              live: record.live,
-            }
-            try {
-              const events = record.live
-                ? undefined
-                : (await query.readSession(record.header.id as never)).events
-              trace.eventsFromQuery = events === undefined ? 'skipped-live' : events.length
-              if (events !== undefined) {
-                const descriptor = events.find(e => e.type === 'subagent/descriptor')
-                trace.hasDescriptor = descriptor !== undefined
-                const data = (descriptor?.data ?? {}) as { provider?: unknown }
-                trace.descriptorProvider = typeof data.provider === 'string' ? data.provider : String(data.provider)
-                trace.eventTypes = [...new Set(events.map(e => String(e.type)))].slice(0, 12)
-              }
-              // Also check the live in-memory store for this id.
-              const liveSession = this.ctx.sessions.get(record.header.id as never)
-              trace.inLiveStore = liveSession !== undefined
-              if (liveSession !== undefined) {
-                const liveEvents = liveSession.snapshotEvents()
-                const desc = liveEvents.find(e => e.type === 'subagent/descriptor')
-                trace.liveEventCount = liveEvents.length
-                trace.liveHasDescriptor = desc !== undefined
-                trace.liveDescriptorProvider = desc !== undefined
-                  ? String(((desc.data ?? {}) as { provider?: unknown }).provider)
-                  : null
-              }
-            } catch (error) {
-              trace.traceError = error instanceof Error ? error.message : String(error)
-            }
-            traces.push(trace)
-          }
-          out.foldTraces = traces
         }
         out.sampleHeaders = records.slice(0, 5).map(r => ({
           id: r.header.id, origin: r.header.origin ?? null,
@@ -552,14 +520,6 @@ export class AntigravityUseCasesService extends TypertRemoteService {
       } catch (error) {
         out.persistenceError = error instanceof Error ? error.message : String(error)
       }
-    }
-    // TEMP: write the payload to disk so it can be read without a screenshot.
-    try {
-      const { writeFile } = await import('node:fs/promises')
-      await writeFile('/tmp/antigravity-mirror-diag.json', JSON.stringify(out, null, 2), 'utf8')
-      out.diagFileWritten = true
-    } catch {
-      out.diagFileWritten = false
     }
     return out
   }
@@ -635,7 +595,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
     validateMode(mode)
     const sandbox = input.sandbox === true
     const permissionPreset = typeof input.permissionPreset === 'string' ? input.permissionPreset.trim() : ''
-    if (permissionPreset !== '') validatePermissionPreset(permissionPreset)
+    if (permissionPreset !== '') validatePreset(permissionPreset)
     const keywords = normalizeKeywords(input.keywords)
     const now = Date.now()
     const record: UseCase = {
@@ -679,7 +639,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
     if (next.description === '') throw invalid('description must be a non-empty string')
     validateEffort(next.effort)
     validateMode(next.mode)
-    if (next.permissionPreset !== '') validatePermissionPreset(next.permissionPreset)
+    if (next.permissionPreset !== '') validatePreset(next.permissionPreset)
     await table.put(next.id, next)
     return next
   }

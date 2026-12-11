@@ -245,7 +245,7 @@ export async function listMirrorRuns(
             : (await query.readSession(header.id)).events
           if (events === undefined) continue
           const run = foldMirror(header, events)
-          if (run !== undefined) runs.push(run)
+          if (run !== undefined) { runs.push(run); seen.add(header.id) }
         } catch (error) {
           // The query engine rejects this session (e.g. format validation
           // failure on an artifact written by an older plugin version). Fall
@@ -260,7 +260,7 @@ export async function listMirrorRuns(
                 const events = await readColdEvents(snap.location, String(header.id), logger)
                 if (events !== undefined) {
                   const run = foldMirror(header, events)
-                  if (run !== undefined) { runs.push(run); fellBack = true }
+                  if (run !== undefined) { runs.push(run); seen.add(header.id); fellBack = true }
                 }
               }
             } catch { /* persistence fallback also failed; skip */ }
@@ -293,7 +293,7 @@ export async function listMirrorRuns(
           const events = await readColdEvents(snap.location, String(header.id), logger)
           if (events === undefined) continue
           const run = foldMirror(header, events)
-          if (run !== undefined) runs.push(run)
+          if (run !== undefined) { runs.push(run); seen.add(header.id) }
         } catch (error) {
           logger?.warn(
             `subagent-antigravity-acp: cold mirror fold failed for ${String(header.id)}: ${error instanceof Error ? error.message : String(error)}`,

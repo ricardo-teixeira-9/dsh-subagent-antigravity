@@ -1175,7 +1175,6 @@ function DelegationFooterButton(props: Record<string, unknown>) {
   }
   const [open, setOpen] = React.useState(false)
   const [state, setState] = React.useState<{ status: 'loading' | 'ready' | 'error'; runs: MirrorRun[]; error?: string }>({ status: 'loading', runs: [] })
-  const [diag, setDiag] = React.useState<Record<string, unknown> | null>(null)
   const [expandedId, setExpandedId] = React.useState<string | null>(null)
   const [expandedSteps, setExpandedSteps] = React.useState<Set<number>>(new Set())
 
@@ -1186,20 +1185,16 @@ function DelegationFooterButton(props: Record<string, unknown>) {
   // Stabilize the API reference: `props` is a new object on every parent
   // re-render (streaming updates change the session header props), so a raw
   // `[api]` dependency would re-fetch on every render while the modal is
-  // open. Memoize once per mount instead — the injected methods are stable.
-  const apiRef = React.useRef(api)
-  apiRef.current = api
-  const stableApi = apiRef.current
+  // open. Memoize once per mount — the injected methods are stable.
+  const stableApi = React.useMemo(() => ({
+    mirrorsForSession: (id: string) => api.mirrorsForSession(id),
+  }), [])
 
   const refresh = React.useCallback(async () => {
     if (!sessionId) { setState({ status: 'ready', runs: [] }); return }
     const result = await stableApi.mirrorsForSession(sessionId)
     if (!result.ok) { setState({ status: 'error', runs: [], error: result.error }); return }
     setState({ status: 'ready', runs: result.value })
-    // TEMP DIAGNOSTIC: fetch the cold-read state alongside the list so an
-    // empty panel can be told apart from a broken reader.
-    const diagnostics = await stableApi.mirrorDiagnostics(sessionId)
-    setDiag(diagnostics.ok ? diagnostics.value : { error: diagnostics.error })
   }, [stableApi, sessionId])
 
   // Fetch only when the window opens; the explicit Refresh button drives
@@ -1217,12 +1212,14 @@ function DelegationFooterButton(props: Record<string, unknown>) {
   // Stop pointer events from bubbling to the document so the parent
   // CatalogDropdown's click-outside handler does not close the dropdown
   // (which would unmount this component and close the modal).
+  // Attach in bubble phase on the modal overlay instead of capture on
+  // document, so pointer events inside the modal still work normally.
   React.useEffect(() => {
     if (!open) return
     const stopBubble = (event: Event) => { event.stopPropagation() }
-    const handler = stopBubble
-    document.addEventListener('pointerdown', handler, true)
-    return () => document.removeEventListener('pointerdown', handler, true)
+    const overlay = document.getElementById('antigravity-delegations-overlay')
+    if (overlay) overlay.addEventListener('pointerdown', stopBubble)
+    return () => overlay?.removeEventListener('pointerdown', stopBubble)
   }, [open])
 
   const statusLabel = (status: string): string => {
@@ -1271,7 +1268,7 @@ function DelegationFooterButton(props: Record<string, unknown>) {
     // through this component's tree, so onClose/refresh handlers still work,
     // but the DOM never passes through the footer slot's clipped subtree).
     open ? createPortal(h(React.Fragment, null,
-      h('div', { style: overlayStyle }),
+      h('div', { id: 'antigravity-delegations-overlay', style: overlayStyle }),
       h('div', { style: windowStyle },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
           h('strong', { style: { fontSize: 15 } }, t('delegations')),
@@ -1281,16 +1278,6 @@ function DelegationFooterButton(props: Record<string, unknown>) {
             onClick: () => setOpen(false),
           }, t('delegationsClose')),
         ),
-        // TEMP DIAGNOSTIC: surface the cold-read state at the TOP of the
-        // window so it is always visible, never clipped below the fold.
-        diag !== null
-          ? h('details', { open: false, style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary)', marginBottom: 8 } },
-              h('summary', { style: { cursor: 'pointer' } }, 'diagnostics'),
-              h('pre', { style: { whiteSpace: 'pre-wrap', wordBreak: 'break-all', marginTop: 6, maxHeight: '40vh', overflowY: 'auto' } },
-                JSON.stringify(diag, null, 2),
-              ),
-            )
-          : null,
         state.status === 'loading' ? h('p', { style: mutedStyle }, t('mirrorsLoading'))
           : state.status === 'error' ? h('p', { style: errorStyle }, state.error ?? t('loadError'))
             : state.runs.length === 0 ? h('p', { style: mutedStyle }, t('delegationsEmpty'))

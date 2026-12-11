@@ -29,6 +29,7 @@ function esbuild(args) {
 const hostExternals = [
   '@deepseek-ai/cordis',
   '@deepseek-ai/dsh-typert-protocol',
+  '@deepseek-ai/dsh-llm',
   '@deepseek-ai/dsh-subagent',
   '@deepseek-ai/dsh-session',
   '@deepseek-ai/dsh-session-persistence',

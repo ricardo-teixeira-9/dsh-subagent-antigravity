@@ -247,7 +247,13 @@ export class AcpAntigravityProvider implements SubagentProvider {
       toolCall: { name?: string; title?: string; kind?: string; args?: unknown }
       options: Array<{ optionId: string; name: string; kind?: string }>
     }): Promise<{ optionId: string } | null> => {
-      const allowOption = req.options.find(o => o.kind?.startsWith('allow') || o.optionId === 'allow')
+      // In 'ask' mode, only allow the single-use 'allow' option (not
+      // 'allow_always'), because the user is approving this one call — not
+      // granting a permanent rule. In 'auto-allow' mode, pick the first
+      // allow option (prefer 'allow' over 'allow_always' for least privilege).
+      const allowOnce = req.options.find(o => o.optionId === 'allow' || o.kind === 'allow_once')
+      const allowAlways = req.options.find(o => o.optionId === 'allow_always' || o.kind === 'allow_always')
+      const allowAny = allowOnce ?? allowAlways ?? req.options.find(o => o.kind?.startsWith('allow') || o.optionId === 'allow')
       const mode = this.config.permissionMode()
       if (mode === 'auto-deny') return null
       if (mode === 'ask') {
@@ -269,9 +275,13 @@ export class AcpAntigravityProvider implements SubagentProvider {
         } catch {
           outcome = 'unavailable'
         }
-        return outcome === 'allowed-once' && allowOption !== undefined ? { optionId: allowOption.optionId } : null
+        // In 'ask' mode, only use the single-use allow option. Never
+        // escalate to 'allow_always' even if that's all the agent offers,
+        // because the user is approving this one call, not a permanent rule.
+        return outcome === 'allowed-once' && allowOnce !== undefined ? { optionId: allowOnce.optionId } : null
       }
-      return allowOption ? { optionId: allowOption.optionId } : null
+      // auto-allow: prefer least-privilege option
+      return allowAny ? { optionId: allowAny.optionId } : null
     }
 
     // Spawn the ACP process
@@ -404,7 +414,7 @@ export class AcpAntigravityProvider implements SubagentProvider {
         // 3. Send prompt and wait for the turn-complete response
         const turn = await client.prompt(prompt, {
           sessionId: session.sessionId,
-          timeoutMs: this.config.printTimeoutMs || undefined,
+          timeoutMs: this.config.printTimeoutMs === 0 ? undefined : this.config.printTimeoutMs,
           onUpdate: update => { /* already handled via onSessionUpdate above */ void update },
         })
 
@@ -416,6 +426,11 @@ export class AcpAntigravityProvider implements SubagentProvider {
           return { output: [], stopReason: 'aborted' }
         }
 
+        // Build output blocks — use the capped outputChunks, not the raw
+        // turn.text which bypasses maxOutputBytes (the client accumulates
+        // its own uncapped copy in prompt()).
+        const cappedText = outputChunks.join('')
+
         // Abnormal stop reasons → error, not silent empty success
         const stopReason = turn.stopReason ?? 'end_turn'
         if (stopReason !== 'end_turn') {
@@ -423,14 +438,12 @@ export class AcpAntigravityProvider implements SubagentProvider {
           return {
             output: [],
             stopReason: 'error',
-            diagnostic: `ACP turn ended with stopReason=${stopReason}${turn.text === '' ? '' : `: ${clip(turn.text)}`}`,
+            diagnostic: `ACP turn ended with stopReason=${stopReason}${cappedText === '' ? '' : `: ${clip(cappedText)}`}`,
           }
         }
-
-        // Build output blocks
         const blocks: { type: 'text'; text: string }[] = []
-        if (turn.text !== '') {
-          blocks.push({ type: 'text', text: turn.text })
+        if (cappedText !== '') {
+          blocks.push({ type: 'text', text: cappedText })
         }
 
         // Append tool activity summary (deduped by toolCallId)
