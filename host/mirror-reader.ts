@@ -247,9 +247,29 @@ export async function listMirrorRuns(
           const run = foldMirror(header, events)
           if (run !== undefined) runs.push(run)
         } catch (error) {
-          logger?.warn(
-            `subagent-antigravity-acp: cold mirror fold failed for ${String(header.id)}: ${error instanceof Error ? error.message : String(error)}`,
-          )
+          // The query engine rejects this session (e.g. format validation
+          // failure on an artifact written by an older plugin version). Fall
+          // back to the raw persistence reader, which is lenient and uses the
+          // multi-frame zstd decoder.
+          let fellBack = false
+          if (persistence !== undefined) {
+            try {
+              const snapshots = await persistence.list()
+              const snap = snapshots.find(s => s.header.id === header.id)
+              if (snap !== undefined) {
+                const events = await readColdEvents(snap.location, String(header.id), logger)
+                if (events !== undefined) {
+                  const run = foldMirror(header, events)
+                  if (run !== undefined) { runs.push(run); fellBack = true }
+                }
+              }
+            } catch { /* persistence fallback also failed; skip */ }
+          }
+          if (!fellBack) {
+            logger?.warn(
+              `subagent-antigravity-acp: cold mirror fold failed for ${String(header.id)}: ${error instanceof Error ? error.message : String(error)}`,
+            )
+          }
         }
       }
     } catch (error) {
@@ -259,8 +279,9 @@ export async function listMirrorRuns(
     }
   }
 
-  // 3. Raw persistence fallback (when no sessionQuery engine is composed).
-  if (query === undefined && persistence !== undefined) {
+  // 3. Raw persistence fallback (when the query engine is absent OR rejected
+  //    sessions that the raw reader can still decode leniently).
+  if (persistence !== undefined) {
     try {
       const snapshots = await persistence.list()
       for (const snap of snapshots) {
