@@ -1182,7 +1182,7 @@ function DelegationFooterButton(props: Record<string, unknown>) {
     // but the DOM never passes through the footer slot's clipped subtree).
     open ? createPortal(h(React.Fragment, null,
       h('div', { style: overlayStyle, onClick: () => setOpen(false) }),
-      h('div', { style: windowStyle },
+      h('div', { style: windowStyle, onClick: (event: React.MouseEvent) => { event.stopPropagation() } },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
           h('strong', { style: { fontSize: 15 } }, t('delegations')),
           h('button', {
