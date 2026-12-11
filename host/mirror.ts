@@ -189,17 +189,17 @@ export class SessionMirror {
       )
       turn.opened = true
     } catch (err) {
-      // session.append() failed — the session is unusable. Degrade to
-      // in-memory-only and close the handle to avoid leaking the write lock.
+      // I7: session.append() failed — the in-memory session is unusable.
+      // Return false and do NOT insert into this.turns so the caller knows
+      // the mirror is broken and subsequent update()/close() calls are no-ops.
+      // Close the handle to avoid leaking the write lock.
       if (handle !== undefined) {
         try { await handle.close() } catch { /* best-effort cleanup */ }
-        turn.handle = undefined
       }
       this.logger.warn(
-        `subagent-antigravity-acp: mirror open append failed for run ${runId}, degrading to in-memory: ${err instanceof Error ? err.message : String(err)}`,
+        `subagent-antigravity-acp: mirror open append failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
       )
-      this.turns.set(runId, turn)
-      return true
+      return false
     }
 
     try {

@@ -98,12 +98,12 @@ export function buildPresetSettings(preset: PermissionPreset, workspace: string)
   }
   // Normalize: strip trailing slashes (but keep the root '/').
   // I7: Strip both '/' and '\' trailing separators. Preserve Windows drive
-  // roots (C:/ or C:\) and POSIX root (/) — a bare 'C:' or '/' from stripping
-  // would be invalid or grant whole-filesystem access.
+  // roots (C:/, C:\, D:/, etc.) and POSIX root (/) — a bare 'C:' or '/' from
+  // stripping would be invalid or grant whole-filesystem access.
   let ws = trimmed.replace(/[/\\]+$/, '')
-  if (ws === '' || ws === 'C:' || ws === 'c:') {
-    // All separators were stripped — this was either '/', 'C:/', or 'C:\'.
-    // Keep the original form (with separator) to preserve the root/drive.
+  if (ws === '' || /^[A-Za-z]:$/.test(ws)) {
+    // All separators were stripped — this was either '/', 'C:/', 'C:\', 'D:/',
+    // etc. Keep the original form (with separator) to preserve the root/drive.
     ws = trimmed
   }
   // Escape backslashes FIRST, then ')' — rule syntax is `name(arg)`, so an

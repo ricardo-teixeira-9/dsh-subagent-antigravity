@@ -63,8 +63,14 @@ class FakeChild extends EventEmitter {
 /**
  * Build a fake AcpClient that scripts a full turn: initialize, createSession,
  * then prompt streams the given updates and resolves with the given result.
+ * When `onPromptRequest` is provided, the scripted server sends a
+ * session/request_permission request to the client before streaming updates.
  */
-function scriptedClient(updates: AcpSessionUpdate[], result: { text: string; stopReason?: string }) {
+function scriptedClient(
+  updates: AcpSessionUpdate[],
+  result: { text: string; stopReason?: string },
+  onPromptRequest?: (requestId: number) => void,
+) {
   const stdin = new PassThrough()
   const stdout = new PassThrough()
   const stderr = new PassThrough()
@@ -91,6 +97,37 @@ function scriptedClient(updates: AcpSessionUpdate[], result: { text: string; sto
       } else if (msg.method === 'session/new') {
         respond(msg.id!, { sessionId: 'fake-session-1' })
       } else if (msg.method === 'session/prompt') {
+        // Send a permission request from the agent if requested.
+        if (onPromptRequest) {
+          const permId = nextId++
+          onPromptRequest(permId)
+          stdout.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: permId,
+            method: 'session/request_permission',
+            params: {
+              toolCall: { name: 'bash', title: 'Run command', kind: 'execute' },
+              options: [
+                { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                { optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+                { optionId: 'deny', name: 'Deny', kind: 'deny' },
+              ],
+            },
+          }) + '\n')
+          // Wait for the client to respond, then stream updates.
+          // Use a longer delay to ensure the client has time to process.
+          setTimeout(() => {
+            for (const u of updates) {
+              stdout.write(JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: { sessionId: 'fake-session-1', update: u },
+              }) + '\n')
+            }
+            respond(msg.id!, { stopReason: result.stopReason ?? 'end_turn', usage: undefined })
+          }, 200)
+          return
+        }
         // Stream updates then resolve the prompt.
         for (const u of updates) {
           stdout.write(JSON.stringify({
@@ -206,7 +243,32 @@ describe('AcpAntigravityProvider', () => {
     const updates: AcpSessionUpdate[] = [
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } },
     ] as AcpSessionUpdate[]
-    const { client } = scriptedClient(updates, { text: 'done', stopReason: 'end_turn' })
+    // Track the permission request ID so we can verify the client's response.
+    let permissionRequestId: number | null = null
+    const { client, stdin, stdout } = scriptedClient(updates, { text: 'done', stopReason: 'end_turn' }, (id) => {
+      permissionRequestId = id
+    })
+    // Capture the client's response to the permission request.
+    // Note: the client responds to stdin (which the scripted server reads),
+    // so we listen on stdin instead of stdout.
+    let clientResponse: any = null
+    let responseBuffer = ''
+    stdin.on('data', (chunk: Buffer) => {
+      responseBuffer += chunk.toString('utf8')
+      let nl: number
+      while ((nl = responseBuffer.indexOf('\n')) >= 0) {
+        const line = responseBuffer.slice(0, nl)
+        responseBuffer = responseBuffer.slice(nl + 1)
+        if (line.trim() === '') continue
+        try {
+          const msg = JSON.parse(line)
+          // The client responds to the permission request with id === permissionRequestId.
+          if (msg.id === permissionRequestId && msg.result) {
+            clientResponse = msg.result
+          }
+        } catch { /* not JSON */ }
+      }
+    })
     const child = new FakeChild()
     const provider = new AcpAntigravityProvider(
       baseDeps(client, child),
@@ -216,6 +278,53 @@ describe('AcpAntigravityProvider', () => {
     const run = await provider.start({ ...fakeRequest(), cwd: realCwd } as ResolvedSubagentStartRequest)
     const result = await run.result
     assert.equal(result.stopReason, 'completed')
+    // Verify the client responded with 'cancelled' (deny) to the permission request.
+    assert.ok(permissionRequestId !== null, 'permission request should have been sent')
+    assert.ok(clientResponse !== null, 'client should have responded to permission request')
+    assert.equal(clientResponse.outcome.outcome, 'cancelled', 'auto-deny should cancel the permission request')
+    await run.dispose()
+  })
+
+  it('auto-allow mode grants tool permissions', async () => {
+    realCwd = await cwdPromise
+    const updates: AcpSessionUpdate[] = [
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } },
+    ] as AcpSessionUpdate[]
+    let permissionRequestId: number | null = null
+    const { client, stdin, stdout } = scriptedClient(updates, { text: 'done', stopReason: 'end_turn' }, (id) => {
+      permissionRequestId = id
+    })
+    let clientResponse: any = null
+    let responseBuffer = ''
+    stdin.on('data', (chunk: Buffer) => {
+      responseBuffer += chunk.toString('utf8')
+      let nl: number
+      while ((nl = responseBuffer.indexOf('\n')) >= 0) {
+        const line = responseBuffer.slice(0, nl)
+        responseBuffer = responseBuffer.slice(nl + 1)
+        if (line.trim() === '') continue
+        try {
+          const msg = JSON.parse(line)
+          if (msg.id === permissionRequestId && msg.result) {
+            clientResponse = msg.result
+          }
+        } catch { /* not JSON */ }
+      }
+    })
+    const child = new FakeChild()
+    const provider = new AcpAntigravityProvider(
+      baseDeps(client, child),
+      baseConfig({ permissionMode: () => 'auto-allow' }),
+    )
+
+    const run = await provider.start({ ...fakeRequest(), cwd: realCwd } as ResolvedSubagentStartRequest)
+    const result = await run.result
+    assert.equal(result.stopReason, 'completed')
+    assert.ok(permissionRequestId !== null, 'permission request should have been sent')
+    assert.ok(clientResponse !== null, 'client should have responded to permission request')
+    assert.equal(clientResponse.outcome.outcome, 'selected', 'auto-allow should select an option')
+    assert.ok(clientResponse.outcome.optionId === 'allow' || clientResponse.outcome.optionId === 'allow_always',
+      'auto-allow should pick allow or allow_always')
     await run.dispose()
   })
 

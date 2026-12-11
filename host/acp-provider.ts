@@ -361,9 +361,12 @@ export class AcpAntigravityProvider implements SubagentProvider {
       cancelled = true
       // Try graceful ACP cancel first, then kill after grace period.
       client.cancel().catch(() => {})
-      abortTimer = setTimeout(() => {
-        try { child.kill('SIGTERM') } catch { /* already dead */ }
-      }, this.config.graceMs)
+      // I5: Guard against double-abort leaking a dangling SIGTERM timer.
+      if (abortTimer === null) {
+        abortTimer = setTimeout(() => {
+          try { child.kill('SIGTERM') } catch { /* already dead */ }
+        }, this.config.graceMs)
+      }
     }
     // I1: Wire abort handling. The pre-aborted check above ensures we only
     // reach here with a live signal, so addEventListener always works.

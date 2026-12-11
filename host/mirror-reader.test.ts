@@ -343,24 +343,33 @@ describe('mirror-reader', () => {
 
 describe('mirror-reader regression (C5 zstd, I4 fallback)', () => {
   it('decodes a multi-frame zstd container with magic bytes inside frame payloads', async () => {
-    // Build a container with two concatenated zstd frames. The second frame's
-    // payload deliberately contains the zstd magic bytes so the old scanner
-    // (slicing [offsets[k], offsets[k+1])) would truncate frame 0. The new
-    // scanner decompresses raw.subarray(start) to end, which handles this.
+    // Build a container with two concatenated zstd frames, both containing
+    // valid mirror JSONL. The second frame's *decompressed* text deliberately
+    // contains the zstd magic bytes so the magic appears inside the container's
+    // byte stream at an offset that is NOT a frame boundary. This is the
+    // adversarial case that broke the old scanner (slicing [offsets[k],
+    // offsets[k+1)) would truncate frame 0 at the false-positive magic).
     //
-    // IMPORTANT: the payloads must be valid mirror JSONL so that foldMirror
-    // can actually produce a run. Plain text would decode fine but yield an
-    // empty run, making the test hollow.
+    // The new scanner decompresses raw.subarray(start) to end-of-buffer, which
+    // stops at the first frame boundary and never truncates. Both frames must
+    // decode and fold into exactly one run with the expected steps.
     const { zstdCompressSync } = await import('node:zlib')
-    // Frame 1: the real mirror log lines (valid JSONL).
-    const frame1Payload = mirrorLogLines({ runId: 'run-frames', parent: 'parent-1', prompt: 'multi-frame test' }).join('\n') + '\n'
-    // Frame 2: a second frame whose *decompressed* text contains the zstd
-    // magic bytes (so the magic appears inside the container's byte stream at
-    // an offset that is NOT a frame boundary). This is the adversarial case
-    // that broke the old scanner.
-    const frame2Payload = 'trailing frame with \x28\xb5\x2f\xfd magic\n'
-    const f1 = zstdCompressSync(Buffer.from(frame1Payload, 'utf8'))
-    const f2 = zstdCompressSync(Buffer.from(frame2Payload, 'utf8'))
+    // Frame 1: descriptor + turn/start + user message (prompt).
+    const frame1Lines = [
+      JSON.stringify({ type: 'session', id: 'run-frames', createdAt: Date.now(), origin: 'subagent', parentSession: 'parent-1' }),
+      JSON.stringify({ type: 'subagent/descriptor', data: { version: 3, mode: 'one-shot', provider: MIRROR_PROVIDER } }),
+      JSON.stringify({ type: 'turn/start', data: { turn: 0 } }),
+      JSON.stringify({ type: 'user/message', data: { content: [{ type: 'text', text: 'multi-frame test' }], source: { kind: 'user' } } }),
+    ]
+    // Frame 2: assistant message + turn/end. The payload contains the zstd
+    // magic bytes (0x28 0xb5 0x2f 0xfd) so the scanner encounters a false
+    // positive at a non-boundary offset.
+    const frame2Lines = [
+      JSON.stringify({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'frame2 answer \x28\xb5\x2f\xfd' }], source: { provider: 'antigravity-agy', model: 'gemini-3.5-flash' } } } }),
+      JSON.stringify({ type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } }),
+    ]
+    const f1 = zstdCompressSync(Buffer.from(frame1Lines.join('\n') + '\n', 'utf8'))
+    const f2 = zstdCompressSync(Buffer.from(frame2Lines.join('\n') + '\n', 'utf8'))
     const container = Buffer.concat([f1, f2])
     assert.ok(container.length > 8)
 
@@ -375,12 +384,22 @@ describe('mirror-reader regression (C5 zstd, I4 fallback)', () => {
     }])
 
     const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
-    // The scanner must decode frame 0 without truncation and fold it into a run.
+    // The scanner must decode BOTH frames without truncation or duplication.
     assert.equal(runs.length, 1, 'multi-frame container should yield exactly one run')
     assert.equal(runs[0].sessionId, 'run-frames')
     // Verify the payload was actually decompressed and folded (not empty).
     assert.ok(runs[0].steps.length > 0, 'expected decoded steps from multi-frame container')
-    assert.equal(runs[0].steps[0].kind, 'prompt', 'expected prompt step from decoded frame')
+    assert.equal(runs[0].steps[0].kind, 'prompt', 'expected prompt step from frame 1')
+    // Verify frame 2 content was decoded: the answer step must exist and
+    // contain the text from frame 2 (including the magic bytes in the payload).
+    const answer = runs[0].steps.find(step => step.kind === 'answer')
+    assert.ok(answer !== undefined, 'expected answer step from frame 2')
+    assert.ok(answer.text?.includes('frame2 answer'), 'frame 2 text should be decoded')
+    // Verify no duplication: exactly one prompt and one answer step.
+    const promptSteps = runs[0].steps.filter(step => step.kind === 'prompt')
+    const answerSteps = runs[0].steps.filter(step => step.kind === 'answer')
+    assert.equal(promptSteps.length, 1, 'exactly one prompt step (no duplication)')
+    assert.equal(answerSteps.length, 1, 'exactly one answer step (no duplication)')
   })
 
   it('decodes a single-frame zstd container (baseline)', async () => {

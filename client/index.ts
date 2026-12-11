@@ -533,7 +533,7 @@ export function apply(ctx: ClientContext): void {
       configPermissionMode: 'ACP permission mode',
       configPermissionModeHelp: 'How the ACP transport answers the agent\u2019s tool-permission prompts: auto-allow (default), auto-deny, or ask (raises an approval card per prompt).',
       configPermissionPreset: 'Headless permission preset',
-      configPermissionPresetHelp: 'Workspace permission preset applied to headless delegations: off (default), workspace-readonly (read_file of the child cwd), workspace-git (read_file + command(git)), or full-auto (read/write + all commands).',
+      configPermissionPresetHelp: 'Workspace permission preset applied to headless delegations: off (default), workspace-readonly (read_file of the child cwd, no commands), workspace-git (read_file of the child cwd + write_file denied, BUT all shell commands pass under always-proceed — not a git-only sandbox), or full-auto (read/write + all commands, no restrictions).',
       configSave: 'Save settings',
       configSaving: 'Saving…',
       configSaved: 'Settings saved.',
@@ -551,11 +551,11 @@ export function apply(ctx: ClientContext): void {
       transportSaved: 'Saved.',
       presetOff: 'Off',
       presetReadonly: 'Workspace read-only',
-      presetGit: 'Workspace + git',
+      presetGit: 'Workspace + git (all commands allowed)',
       presetFullAuto: 'Full auto',
       presetInherit: 'Inherit (plugin default)',
       permissionPreset: 'Workspace permissions',
-      permissionPresetHelp: 'Per-use-case permission preset for headless delegations. "Inherit" uses the plugin-level default. ACP transport ignores this (uses permissionMode instead).',
+      permissionPresetHelp: 'Per-use-case permission preset for headless delegations. "Inherit" uses the plugin-level default. ACP transport ignores this (uses permissionMode instead). Note: workspace-git allows ALL shell commands under always-proceed (only write_file is denied) — it is not a git-only sandbox.',
       mirrorsLoading: 'Loading delegations…',
       mirrorStatusCompleted: 'completed',
       mirrorStatusAborted: 'aborted',
@@ -744,7 +744,7 @@ function UseCasePanel(props: Record<string, unknown>) {
     h(TransportToggle, { t, transportMode, api, onModeChange: setTransportMode }),
     state.status === 'ready' && state.error !== undefined ? h('p', { style: warningStyle }, t('modelsError'), ': ', state.error) : null,
     deleteError !== null ? h('p', { style: errorStyle }, t('deleteError'), ': ', deleteError) : null,
-    quota !== null ? h(QuotaSummary, { t, quota, api }) : null,
+    quota !== null ? h(QuotaSummary, { t, quota, api, onConfigSaved: refresh }) : null,
     state.status === 'loading' ? h('p', { style: mutedStyle }, t('loading'))
       : state.status === 'error' ? h('p', { style: errorStyle }, state.error ?? t('loadError'))
         : state.items.length === 0 ? h('p', { style: mutedStyle }, t('empty'))
@@ -819,6 +819,10 @@ function QuotaConfigPage(props: { t: (key: string) => string; form: ConfigPageFo
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
   const [saved, setSaved] = React.useState(false)
+  // I9: Track whether the current revision bump was caused by this form's own
+  // save, so the useEffect below doesn't immediately wipe the "Settings saved."
+  // confirmation when the host pushes the new revision.
+  const selfSaveRef = React.useRef(false)
   const revision = state.revision
   React.useEffect(() => {
     setEnabledDraft(typeof value?.quotaCheckEnabled === 'boolean' ? value.quotaCheckEnabled : false)
@@ -827,7 +831,13 @@ function QuotaConfigPage(props: { t: (key: string) => string; form: ConfigPageFo
     setPermissionModeDraft(typeof value?.permissionMode === 'string' ? value.permissionMode : 'auto-allow')
     setPermissionPresetDraft(typeof value?.permissionPreset === 'string' ? value.permissionPreset : 'off')
     setError(null)
-    setSaved(false)
+    // I9: Only clear `saved` when the revision change came from an external
+    // save (reload, another tab), not from this form's own successful save.
+    if (selfSaveRef.current) {
+      selfSaveRef.current = false
+    } else {
+      setSaved(false)
+    }
   }, [revision])
 
   if (state.status === 'loading') return h('p', { style: mutedStyle }, t('configLoading'))
@@ -850,8 +860,12 @@ function QuotaConfigPage(props: { t: (key: string) => string; form: ConfigPageFo
       { op: 'set', path: ['permissionPreset'], value: permissionPresetDraft },
     ], revision)
     setBusy(false)
-    if (ok) setSaved(true)
-    else setError(t('configSaveError'))
+    if (ok) {
+      // I9: Mark this revision bump as self-caused so the useEffect doesn't
+      // immediately clear the "Settings saved." confirmation.
+      selfSaveRef.current = true
+      setSaved(true)
+    } else setError(t('configSaveError'))
   }
 
   return h('form', { style: formStyle, onSubmit: submit },
@@ -949,9 +963,9 @@ function TransportToggle(props: { t: (key: string) => string; transportMode: str
   )
 }
 
-function QuotaSummary(props: { t: (key: string) => string; quota: QuotaStatus; api: QuotaApi }) {
+function QuotaSummary(props: { t: (key: string) => string; quota: QuotaStatus; api: QuotaApi; onConfigSaved: () => void }) {
   const { createElement: h } = React
-  const { t, quota, api } = props
+  const { t, quota, api, onConfigSaved } = props
   const [thresholdDraft, setThresholdDraft] = React.useState(String(quota.thresholdPercent))
   const [enabledDraft, setEnabledDraft] = React.useState(quota.enabled)
   const [busy, setBusy] = React.useState(false)
@@ -974,8 +988,12 @@ function QuotaSummary(props: { t: (key: string) => string; quota: QuotaStatus; a
     const result = await api.setQuotaConfig({ enabled: enabledDraft, thresholdPercent: threshold })
     setBusy(false)
     if (!result.ok) { setError(result.error); return }
-    if (result.value.ok) setSaved(true)
-    else setError(result.value.error)
+    if (result.value.ok) {
+      setSaved(true)
+      // I8: Notify the parent to re-fetch quota so the displayed threshold,
+      // breach highlighting, and enabled/disabled state refresh immediately.
+      onConfigSaved()
+    } else setError(result.value.error)
   }
   if (!quota.enabled) {
     return h('p', { style: mutedStyle }, t('quotaDisabled'))

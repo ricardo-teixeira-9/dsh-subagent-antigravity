@@ -502,10 +502,16 @@ export class AcpClient {
 
   /** Serialize a message as newline-delimited JSON and write to stdin. */
   private writeLine(message: AcpMessage): void {
-    // I5: Guard against writing to an ended/destroyed stream. Node emits
+    // I5/I3: Guard against writing to an ended/destroyed stream. Node emits
     // ERR_STREAM_WRITE_AFTER_END as an async 'error' event (not a sync throw),
     // so a try/catch around .write() won't catch it. Check stream state first.
-    if (this.closed || this.stdin.writableEnded || this.stdin.destroyed) return;
+    if (this.closed || this.stdin.writableEnded || this.stdin.destroyed) {
+      // I3: If the stream is dead but we haven't marked ourselves closed yet,
+      // trigger onStreamEnd so pending request() promises reject immediately
+      // instead of hanging until timeout (which may be indefinite).
+      if (!this.closed) this.onStreamEnd();
+      return;
+    }
     try {
       const json = JSON.stringify(message);
       if (this.onStdinChunk) this.onStdinChunk(json);
@@ -597,12 +603,15 @@ export class AcpClient {
       // The ACP spec puts sessionId on params, not params.update. Propagate it
       // so prompt()'s per-session filter works for concurrent sessions.
       const update = params?.update as AcpSessionUpdate | undefined;
-      if (update) {
+      // I6: Guard against malformed params.update (primitive instead of object).
+      if (update && typeof update === 'object') {
         const paramsSessionId = (params as Record<string, unknown>)?.sessionId as string | undefined
         if (paramsSessionId !== undefined && update.sessionId === undefined) {
           update.sessionId = paramsSessionId
         }
-        for (const handler of this.sessionUpdateHandlers) {
+        // I6: Iterate over a copy so a handler unregistering itself during
+        // dispatch doesn't corrupt the iteration.
+        for (const handler of [...this.sessionUpdateHandlers]) {
           try { handler(update); } catch { /* handler error */ }
         }
       }
