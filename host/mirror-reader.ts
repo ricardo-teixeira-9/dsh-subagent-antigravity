@@ -18,7 +18,7 @@ import type { Logger } from '@deepseek-ai/cordis'
 import type SessionPersistence from '@deepseek-ai/dsh-session-persistence'
 import type { SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
 import { readFile } from 'node:fs/promises'
-import { zstdDecompress } from 'node:zlib'
+import { zstdDecompressSync } from 'node:zlib'
 
 /** The descriptor provider marker written by `mirror.ts` on every ACP mirror. */
 export const MIRROR_PROVIDER = 'subagent-antigravity-acp'
@@ -63,6 +63,51 @@ export interface MirrorRun {
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 
 /**
+ * Scan a zstd container for frame boundaries and decompress every frame.
+ *
+ * The session persistence layer writes one zstd frame per `append()` call
+ * (each frame is self-contained), then concatenates them into a single
+ * `.jsonl.zstd` artifact. Node's one-shot `zstdDecompress` only decodes the
+ * FIRST frame, silently hiding every subsequent event. This scanner finds
+ * each frame's magic bytes, decompresses each frame slice independently,
+ * and concatenates the plaintext lines.
+ *
+ * Strategy: collect every offset where the 4-byte zstd magic appears, then
+ * decompress the slice `[magic_k, magic_{k+1})` for each candidate. Node's
+ * `zstdDecompressSync` stops at the first frame boundary, so trailing bytes
+ * from the next frame are harmless — the output is exactly frame k's
+ * plaintext. A false-positive magic inside compressed data is astronomically
+ * unlikely and, if it occurs, yields a decompression error that is skipped.
+ */
+function decodeZstdContainer(raw: Buffer): string {
+  const offsets: number[] = []
+  for (let i = 0; i + 4 <= raw.length; i++) {
+    if (raw[i] === 0x28 && raw[i + 1] === 0xb5 && raw[i + 2] === 0x2f && raw[i + 3] === 0xfd) {
+      offsets.push(i)
+    }
+  }
+  if (offsets.length === 0) {
+    // No magic found: fall back to one-shot decompress (single-frame case).
+    try {
+      return zstdDecompressSync(raw).toString('utf8')
+    } catch {
+      return raw.toString('utf8')
+    }
+  }
+  const chunks: string[] = []
+  for (let k = 0; k < offsets.length; k++) {
+    const start = offsets[k]
+    const end = k + 1 < offsets.length ? offsets[k + 1] : raw.length
+    try {
+      chunks.push(zstdDecompressSync(raw.subarray(start, end)).toString('utf8'))
+    } catch {
+      // Corrupt or false-positive frame: skip it, keep going.
+    }
+  }
+  return chunks.join('')
+}
+
+/**
  * Read a session log artifact (`.jsonl.zstd` or plaintext `.jsonl`) into
  * decoded text. Decompression is async via Node's built-in `node:zlib`
  * `zstdDecompress` — no external binary, no event-loop blocking.
@@ -74,13 +119,10 @@ const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 async function readSessionLogText(path: string): Promise<string> {
   const raw = await readFile(path)
   if (raw.length >= 4 && raw.subarray(0, 4).equals(ZSTD_MAGIC)) {
-    const decompressed = await new Promise<Buffer>((resolve, reject) => {
-      zstdDecompress(raw, (err, result) => {
-        if (err !== null) reject(err)
-        else resolve(result)
-      })
-    })
-    return decompressed.toString('utf8')
+    // Multi-frame container: the persistence layer writes one zstd frame per
+    // append() call. Node's one-shot zstdDecompress only decodes the first
+    // frame, hiding all subsequent events. Use the frame scanner instead.
+    return decodeZstdContainer(raw)
   }
   if (path.endsWith('.zstd')) {
     // Extension says zstd but magic bytes do not match: treat as plaintext
