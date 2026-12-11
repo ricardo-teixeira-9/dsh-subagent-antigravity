@@ -1135,6 +1135,17 @@ function DelegationFooterButton(props: Record<string, unknown>) {
     return () => document.removeEventListener('keydown', onKey)
   }, [open])
 
+  // Stop pointer events from bubbling to the document so the parent
+  // CatalogDropdown's click-outside handler does not close the dropdown
+  // (which would unmount this component and close the modal).
+  React.useEffect(() => {
+    if (!open) return
+    const stopBubble = (event: Event) => { event.stopPropagation() }
+    const handler = stopBubble
+    document.addEventListener('pointerdown', handler, true)
+    return () => document.removeEventListener('pointerdown', handler, true)
+  }, [open])
+
   const statusLabel = (status: string): string => {
     switch (status) {
       case 'completed': return t('mirrorStatusCompleted')
