@@ -1194,7 +1194,7 @@ function DelegationFooterButton(props: Record<string, unknown>) {
         // TEMP DIAGNOSTIC: surface the cold-read state at the TOP of the
         // window so it is always visible, never clipped below the fold.
         diag !== null
-          ? h('details', { open: true, style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary)', marginBottom: 8 } },
+          ? h('details', { open: false, style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary)', marginBottom: 8 } },
               h('summary', { style: { cursor: 'pointer' } }, 'diagnostics'),
               h('pre', { style: { whiteSpace: 'pre-wrap', wordBreak: 'break-all', marginTop: 6, maxHeight: '40vh', overflowY: 'auto' } },
                 JSON.stringify(diag, null, 2),
