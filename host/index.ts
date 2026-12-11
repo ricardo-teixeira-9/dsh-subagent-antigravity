@@ -63,8 +63,11 @@ declare module '@deepseek-ai/cordis' {
       }
     }
     /** The durable session store (dsh-session), used to mirror ACP runs.
-     *  Optional: the mirror degrades gracefully when the session store is
-     *  not composed (no live-session folding, cold reads only). */
+     *  Optional at runtime: accessed via ctx.get('sessions') which returns
+     *  undefined when the session store is not composed (no live-session
+     *  folding, cold reads only). The type augmentation in dsh-session
+     *  declares it as SessionStore, but that is a compile-time contract;
+     *  runtime access must use ctx.get() for graceful degradation. */
     sessions: SessionStore
     /** The durable session persistence service (dsh-session-persistence), used to persist mirror sessions.
      *  Optional: consumed via ctx.get() with graceful degradation. */
@@ -337,7 +340,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
             useCases,
             quotaGate: this.quotaGate,
             approval: () => ctx.get('approval') as NonNullable<AcpProviderDeps['approval']> extends () => infer T ? T : never,
-            sessions: ctx.sessions,
+            sessions: ctx.get('sessions') as SessionStore | undefined,
             sessionPersistence: ctx.get('sessionPersistence') as SessionPersistence | undefined,
             logger: ctx.logger('subagent-antigravity-acp'),
             spawnAcpProcess: (opts) => {
@@ -480,19 +483,19 @@ export class AntigravityUseCasesService extends TypertRemoteService {
   /** List the ACP mirror runs (delegation transcripts) for the panel. */
   @Remote('mirrors')
   async mirrors(): Promise<readonly MirrorRun[]> {
-    return listMirrorRuns(this.ctx.sessions, this.ctx.get('sessionQuery') as SessionQueryEngine | undefined, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, this.ctx.logger?.('subagent-antigravity-acp'))
+    return listMirrorRuns(this.ctx.get('sessions') as SessionStore | undefined, this.ctx.get('sessionQuery') as SessionQueryEngine | undefined, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, this.ctx.logger?.('subagent-antigravity-acp'))
   }
 
   /** List ACP mirror runs delegated from one parent session (footer window). */
   @Remote('mirrorsForSession')
   async mirrorsForSession(parentSessionId: string): Promise<readonly MirrorRun[]> {
-    return listMirrorRuns(this.ctx.sessions, this.ctx.get('sessionQuery') as SessionQueryEngine | undefined, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, this.ctx.logger?.('subagent-antigravity-acp'), parentSessionId)
+    return listMirrorRuns(this.ctx.get('sessions') as SessionStore | undefined, this.ctx.get('sessionQuery') as SessionQueryEngine | undefined, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, this.ctx.logger?.('subagent-antigravity-acp'), parentSessionId)
   }
 
   /** Read one ACP mirror run's folded steps by session id. */
   @Remote('mirrorSteps')
   async mirrorSteps(sessionId: string): Promise<readonly MirrorStep[]> {
-    const run = await readMirrorRun(this.ctx.sessions, this.ctx.get('sessionQuery') as SessionQueryEngine | undefined, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, sessionId, this.ctx.logger?.('subagent-antigravity-acp'))
+    const run = await readMirrorRun(this.ctx.get('sessions') as SessionStore | undefined, this.ctx.get('sessionQuery') as SessionQueryEngine | undefined, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, sessionId, this.ctx.logger?.('subagent-antigravity-acp'))
     if (run === undefined) throw notFound(sessionId)
     return run.steps
   }

@@ -39,7 +39,7 @@ const MAX_MIRROR_CHARS = 16 * 1024 * 1024
 interface MirrorTurn {
   readonly session: Session
   /** Durable persistence handle; undefined when persistence is unavailable. */
-  readonly handle?: SessionHandle
+  handle?: SessionHandle
   /** Number of events already persisted to the handle. */
   storedCount: number
   /** Per-turn persistence serialization chain: every persistSuffix call is
@@ -53,6 +53,11 @@ interface MirrorTurn {
   step: number
   /** toolCallId → seq of the `tool/call` event, for pairing tool results. */
   readonly openToolCalls: Map<string, { callId: ToolCallId; seq: number }>
+  /** Monotonic counter for anonymous tool calls (no toolCallId). Using
+   *  openToolCalls.size was broken: after inserting tool-0, size becomes 1,
+   *  so a subsequent tool_call_update would compute tool-1 and never match
+   *  tool-0. A dedicated counter is stable across call/update pairs. */
+  anonToolCounter: number
   /** Whether the turn was opened but not yet closed. */
   opened: boolean
   closed: boolean
@@ -153,7 +158,7 @@ export class SessionMirror {
       persistChain: Promise.resolve(),
       turn: 1,
       step: 1,
-      openToolCalls: new Map(),
+      openToolCalls: new Map(), anonToolCounter: 0,
       opened: false,
       closed: false,
       text: [],
@@ -186,14 +191,19 @@ export class SessionMirror {
       // Persist the initial events.
       await this.persistSuffix(turn)
     } catch (err) {
-      // Clean up the persistence handle on error to avoid leaking it.
+      // Initial persistSuffix failed. Degrade to in-memory-only (like
+      // persistence.create() failure does) rather than returning false and
+      // leaving an orphaned "running" session in the SessionStore. Close
+      // the handle to avoid leaking the write lock, then clear it from the
+      // turn so subsequent updates skip persistence.
       if (handle !== undefined) {
         try { await handle.close() } catch { /* best-effort cleanup */ }
+        turn.handle = undefined
       }
       this.logger.warn(
-        `subagent-antigravity-acp: mirror open failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
+        `subagent-antigravity-acp: mirror open persist failed for run ${runId}, degrading to in-memory: ${err instanceof Error ? err.message : String(err)}`,
       )
-      return false
+      // Fall through to add the turn to this.turns as in-memory-only.
     }
 
     this.turns.set(runId, turn)
@@ -359,7 +369,7 @@ export class SessionMirror {
         // use the open-count BEFORE insertion, not after (size increments on
         // insert, so a later update would compute a different id and fail to
         // match). A real toolCallId always wins.
-        const rawId = call.toolCallId ?? `tool-${turn.openToolCalls.size}`
+        const rawId = call.toolCallId ?? `tool-anon-${turn.anonToolCounter++}`
         const callId = rawId as unknown as ToolCallId
         const name = call.name ?? call.title ?? call.kind ?? 'tool'
         const event = session.append('tool/call', {
@@ -374,7 +384,22 @@ export class SessionMirror {
       }
       case 'tool_call_update': {
         const call = update as { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string; rawInput?: unknown; args?: unknown; content?: unknown; rawOutput?: unknown }
-        const rawId = call.toolCallId ?? `tool-${turn.openToolCalls.size}`
+        // For anonymous updates, match the most recently assigned anonymous
+        // tool call. ACP tool_call_update without toolCallId is inherently
+        // ambiguous when multiple anonymous calls are open, but the common
+        // case is sequential (one call → one update → close).
+        let rawId: string
+        if (call.toolCallId !== undefined) {
+          rawId = call.toolCallId
+        } else {
+          // Find the most recent anon tool call still open.
+          let lastAnon: string | undefined
+          for (const key of turn.openToolCalls.keys()) {
+            if (key.startsWith('tool-anon-')) lastAnon = key
+          }
+          if (lastAnon === undefined) break // no open anonymous call to update
+          rawId = lastAnon
+        }
         const open = turn.openToolCalls.get(rawId)
         if (open === undefined) break
         // A status-less update is NOT terminal: treat it as an intermediate

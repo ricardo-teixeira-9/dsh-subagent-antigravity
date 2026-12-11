@@ -18,7 +18,6 @@ import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { Logger } from '@deepseek-ai/cordis'
 import {
   NO_START_CAPABILITIES,
-  SUBAGENT_DESCRIPTOR_VERSION,
   assertPositiveFinite,
   assertUsableCwd,
   settleRunResult,
@@ -28,10 +27,10 @@ import {
   type SubagentRun,
 } from '@deepseek-ai/dsh-subagent'
 import { matchUseCase } from './matching.ts'
+import { AcpClient, type AcpSessionUpdate, type AcpUsageUpdate } from './acp-client.ts'
 import { SessionMirror, type MirrorOutcome } from './mirror.ts'
 import type { QuotaGate } from './quota.ts'
 import type { UseCase } from './types.ts'
-import { AcpClient, AcpError, type AcpSessionUpdate, type AcpUsageUpdate } from './acp-client.ts'
 
 const DIAGNOSTIC_LIMIT = 4_096
 
@@ -40,7 +39,7 @@ function clip(text: string): string {
   if (bytes <= DIAGNOSTIC_LIMIT) return text
   // Slice by character count that fits within the byte limit (approximate:
   // worst case 4 bytes/char, but most text is 1-3 bytes/char).
-  const maxChars = Math.floor(DIAGNOSTIC_LIMIT / 4)
+  const maxChars = Math.floor(DIAGNOSTIC_LIMIT)
   return text.slice(0, maxChars) + '\n[truncated]'
 }
 
@@ -239,7 +238,7 @@ export class AcpAntigravityProvider implements SubagentProvider {
 
     // Resolve the executable
     const executable = await this.deps.resolveExecutable(this.config.command, undefined, request.signal)
-    const { model, effort, mode, sandbox } = this.route(request)
+    const { model, effort, sandbox } = this.route(request)
     const args = this.buildArgs(sandbox)
 
     // Permission handler policy: auto-allow picks the first allow option,
@@ -262,6 +261,11 @@ export class AcpAntigravityProvider implements SubagentProvider {
       const allowAny = allowOnce ?? allowAlways ?? options.find(o => o.kind?.startsWith('allow') || o.optionId === 'allow')
       const mode = this.config.permissionMode()
       if (mode === 'auto-deny') return null
+      // Fail closed on any unexpected permissionMode value: only the three
+      // documented modes are handled explicitly; anything else (e.g. a
+      // future mode added without updating this handler, or a corrupted
+      // config value) defaults to deny rather than silently auto-allowing.
+      if (mode !== 'auto-allow' && mode !== 'ask') return null
       if (mode === 'ask') {
         // Fail closed when no single-use allow option is available: never
         // escalate to allow_always in ask mode, and never prompt the user
@@ -269,7 +273,7 @@ export class AcpAntigravityProvider implements SubagentProvider {
         if (allowOnce === undefined) return null
         const approval = this.deps.approval?.()
         if (approval === undefined) return null // fail closed: no channel
-        const toolLabel = req.toolCall.name ?? req.toolCall.title ?? 'unknown tool'
+        const toolLabel = req.toolCall?.name ?? req.toolCall?.title ?? 'unknown tool'
         let outcome: 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
         try {
           outcome = await approval.request({
@@ -317,33 +321,39 @@ export class AcpAntigravityProvider implements SubagentProvider {
     client.setPermissionHandler(async req => resolvePermission(req as never))
 
     let cancelled = false
+    let abortTimer: ReturnType<typeof setTimeout> | null = null
     const onAbort = () => {
       cancelled = true
-      // Try graceful ACP cancel first, then kill
+      // Try graceful ACP cancel first, then kill after grace period.
       client.cancel().catch(() => {})
-      setTimeout(() => {
+      abortTimer = setTimeout(() => {
         try { child.kill('SIGTERM') } catch { /* already dead */ }
       }, this.config.graceMs)
     }
-    request.signal.addEventListener('abort', onAbort)
+    // Check already-aborted BEFORE attaching the listener: if the signal
+    // is already aborted, addEventListener('abort') never fires and the
+    // spawn would run the full turn before the check at line ~457.
+    if (request.signal.aborted) {
+      onAbort()
+    } else {
+      request.signal.addEventListener('abort', onAbort)
+    }
 
     // Accumulated output and tool call log for this turn
     const outputChunks: string[] = []
     const toolCalls: string[] = []
-    /** toolCallId → summary line, keyed so tool_call_update updates in place. */
-    const toolCallsById = new Map<string, string>()
-    const thoughts: string[] = []
+    /** toolCallId → { label, status }, keyed so tool_call_update updates in place.
+     *  The label is preserved when a tool_call_update omits name/title/kind
+     *  (ACP notifications typically carry only toolCallId + status + content). */
+    const toolCallsById = new Map<string, { label: string; status: string }>()
+
     let lastUsage: AcpUsageUpdate | null = null
     let byteCount = 0
-    // Reserve budget for agent_message_chunk so a verbose thought stream
-    // cannot exhaust maxOutputBytes and drop the final answer text. The
-    // reserve is half the cap; thoughts consume only the non-reserved share.
-    const messageReserve = Math.floor(this.config.maxOutputBytes / 2)
 
-    const formatToolLine = (call: { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string }): string => {
+    const formatToolLine = (call: { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string }): { label: string; status: string } => {
       const label = call.name ?? call.title ?? call.kind ?? 'unknown'
       const status = call.status ?? 'pending'
-      return `[tool ${status}] ${label}`
+      return { label, status }
     }
 
     // Register streaming handler
@@ -358,32 +368,36 @@ export class AcpAntigravityProvider implements SubagentProvider {
           const content = update.content as { type?: string; text?: string } | undefined
           if (content?.text) {
             const remaining = this.config.maxOutputBytes - byteCount
-            const text = content.text.slice(0, remaining)
+            // Byte-aware slice: remaining is in UTF-8 bytes, but String.slice()
+            // counts UTF-16 code units. For multi-byte text (CJK, emoji), a
+            // char-count slice can overshoot the byte budget by up to 3×.
+            // Encode to a Buffer, slice by bytes, then decode back.
+            const buf = Buffer.from(content.text, 'utf8')
+            const sliced = buf.subarray(0, remaining)
+            const text = sliced.toString('utf8')
             outputChunks.push(text)
-            byteCount += Buffer.byteLength(text, 'utf8')
+            byteCount += sliced.length
           }
           break
         }
         case 'agent_thought_chunk': {
-          // Thoughts consume only the non-reserved share of the budget: the
-          // reserve stays available for agent_message_chunk so the final
-          // answer is never dropped by a verbose thought stream.
-          if (byteCount >= this.config.maxOutputBytes - messageReserve) break
-          const content = update.content as { type?: string; text?: string } | undefined
-          if (content?.text) {
-            const remaining = this.config.maxOutputBytes - messageReserve - byteCount
-            const text = content.text.slice(0, remaining)
-            thoughts.push(text)
-            byteCount += Buffer.byteLength(text, 'utf8')
-          }
+          // Thoughts are mirrored via mirror?.update() above but NOT counted
+          // against the output byte budget: they are not part of the run's
+          // returned text, and charging them would silently halve the
+          // effective cap for agent_message_chunk. The mirror already
+          // receives every update independently of this cap.
           break
         }
         case 'tool_call':
         case 'tool_call_update': {
           const call = update as { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string }
           const id = call.toolCallId ?? `anon-${toolCallsById.size}`
-          const line = formatToolLine(call)
-          toolCallsById.set(id, line)
+          const { label, status } = formatToolLine(call)
+          // Preserve the existing label when the update omits name/title/kind
+          // (ACP tool_call_update typically carries only toolCallId + status).
+          const existing = toolCallsById.get(id)
+          const finalLabel = (label === 'unknown' && existing !== undefined) ? existing.label : label
+          toolCallsById.set(id, { label: finalLabel, status })
           break
         }
         case 'plan': {
@@ -477,11 +491,14 @@ export class AcpAntigravityProvider implements SubagentProvider {
         }
 
         // Append tool activity summary (deduped by toolCallId)
-        const activityLines = [...toolCallsById.values(), ...toolCalls]
+        const activityLines = [...[...toolCallsById.values()].map(t => `[tool ${t.status}] ${t.label}`), ...toolCalls]
         if (activityLines.length > 0) {
           blocks.push({ type: 'text', text: '\n--- Tool Activity ---\n' + activityLines.join('\n') })
         }
 
+        // Clear the abort timer on normal exit to avoid leaking it.
+        if (abortTimer !== null) { clearTimeout(abortTimer); abortTimer = null }
+        request.signal.removeEventListener('abort', onAbort)
         await mirror?.close(runId, { kind: 'completed' })
         return { output: blocks, stopReason: 'completed' }
       } catch (err) {
@@ -490,7 +507,9 @@ export class AcpAntigravityProvider implements SubagentProvider {
           return { output: [], stopReason: 'aborted' }
         }
 
-        // Clean up on error
+        // Clean up on error: clear abort timer, close client.
+        if (abortTimer !== null) { clearTimeout(abortTimer); abortTimer = null }
+        request.signal.removeEventListener('abort', onAbort)
         await client.close().catch(() => {})
 
         const message = err instanceof Error ? err.message : String(err)
@@ -513,7 +532,7 @@ export class AcpAntigravityProvider implements SubagentProvider {
         return blocks
       },
       collectDiagnostic: () => {
-        const activityLines = [...toolCallsById.values(), ...toolCalls]
+        const activityLines = [...[...toolCallsById.values()].map(t => `[tool ${t.status}] ${t.label}`), ...toolCalls]
         if (activityLines.length > 0) return activityLines.join('\n')
         if (lastUsage) return `quota: ${lastUsage.used}/${lastUsage.size ?? '?'}`
         return undefined
@@ -533,23 +552,27 @@ export class AcpAntigravityProvider implements SubagentProvider {
         client.cancel().catch(() => {})
       },
       teardown: async () => {
+        // Clear any pending abort timer to avoid a double-kill.
+        if (abortTimer !== null) { clearTimeout(abortTimer); abortTimer = null }
+        request.signal.removeEventListener('abort', onAbort)
         // Close the mirror if the run ended without attempt() reaching a close
         // path (e.g. abort before the turn settled). Idempotent.
         await mirror?.close(runId, { kind: 'aborted' })
         await client.close().catch(() => {})
         // Already exited normally — nothing to kill or wait for.
         if (child.exitCode !== null || child.signalCode !== null) return
-        // Ensure process is dead
+        // Ensure process is dead (guard against ESRCH on an already-reaped child).
         if (!child.killed) {
-          child.kill('SIGTERM')
+          try { child.kill('SIGTERM') } catch { /* already dead */ }
         }
-        // Wait for process exit with grace
+        // Wait for process exit with grace. Use once() so a late exit event
+        // from a prior kill doesn't leave a dangling listener.
         await new Promise<void>(resolve => {
           const timer = setTimeout(() => {
             try { child.kill('SIGKILL') } catch { /* already dead */ }
             resolve()
           }, this.config.graceMs)
-          child.on('exit', () => {
+          child.once('exit', () => {
             clearTimeout(timer)
             resolve()
           })

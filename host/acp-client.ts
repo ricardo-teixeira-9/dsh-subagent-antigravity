@@ -181,6 +181,9 @@ export class AcpClient {
   /** True while close() is in flight: new external requests are blocked, but
    *  the internal session/close RPC is still allowed through. */
   private closing = false;
+
+  /** Memoized close() promise so concurrent callers share one shutdown sequence. */
+  private closePromise: Promise<void> | null = null;
   private readonly notificationHandlers: AcpNotificationHandler[] = [];
   private readonly sessionUpdateHandlers: AcpSessionUpdateHandler[] = [];
   private permissionHandler: AcpPermissionHandler | null = null;
@@ -408,6 +411,13 @@ export class AcpClient {
    */
   async close(): Promise<void> {
     if (this.closed) return;
+    // Single-flight: if close() is already in progress, share its promise.
+    if (this.closePromise !== null) return this.closePromise;
+    this.closePromise = this.doClose();
+    return this.closePromise;
+  }
+
+  private async doClose(): Promise<void> {
     this.closing = true;
 
     // Best-effort session close with a short timeout. The `closing` flag
@@ -607,10 +617,12 @@ export class AcpClient {
           const handlerResult = await this.permissionHandler(permissionReq);
           // Re-check closed after the async handler resolves: the process may
           // have died while we were prompting the user. Writing to a dead
-          // stdin would throw; instead, treat as cancelled.
+          // stdin would throw ERR_STREAM_WRITE_AFTER_END; return early
+          // instead of falling through to writeLine.
           if (this.closed || this.closing) {
-            result = { outcome: { outcome: 'cancelled' } };
-          } else if (handlerResult && handlerResult.optionId) {
+            return;
+          }
+          if (handlerResult && handlerResult.optionId) {
             result = { outcome: { outcome: 'selected', optionId: handlerResult.optionId } };
           } else {
             result = { outcome: { outcome: 'cancelled' } };
@@ -621,6 +633,8 @@ export class AcpClient {
         }
         this.writeLine({ jsonrpc: '2.0', id, result } as AcpJsonRpcResponse);
       } catch (err) {
+        // Guard against writing to a dead stdin in the error path too.
+        if (this.closed || this.closing) return;
         this.writeLine({
           jsonrpc: '2.0', id,
           error: { code: -32000, message: err instanceof Error ? err.message : 'Permission handler error' },
@@ -691,9 +705,18 @@ export function spawnAcpProcess(options: AcpClientSpawnOptions): {
   const child = spawn(options.command ?? 'agy', args, {
     cwd: options.cwd,
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, ...(options.env ?? {}) },
-    signal: options.signal,
+    // Do NOT spread process.env: it leaks DSH_* harness variables and
+    // secrets into the child. Only pass the explicitly scoped env.
+    env: options.env,
+    // Do NOT pass signal to spawn(): it kills the child immediately on
+    // abort, bypassing the graceful session/cancel → SIGTERM → SIGKILL
+    // sequence. The caller (AcpAntigravityProvider) wires abort handling
+    // via request.signal.addEventListener + client.cancel() instead.
   });
+
+  // Prevent unhandled 'error' events from crashing the process.
+  child.on('error', () => { /* client handles cleanup via markClosed */ })
+  child.stdin!.on('error', () => { /* EPIPE when child exits; safe to ignore */ })
 
   const client = new AcpClient({
     stdin: child.stdin!,
@@ -701,13 +724,12 @@ export function spawnAcpProcess(options: AcpClientSpawnOptions): {
     stderr: child.stderr!,
     requestTimeoutMs: options.requestTimeoutMs,
     graceMs: options.graceMs,
-    onExit: (code, signal) => {
-      // Process exited — client handles cleanup
-    },
   });
 
-  // Report actual exit
-  child.on('exit', () => {
+  // 'close' (not 'exit'): Node emits 'exit' before buffered stdout drains;
+  // 'close' fires after all stdio streams finish, so markClosed() won't
+  // discard a final batch of notifications.
+  child.on('close', () => {
     client.markClosed();
   });
 

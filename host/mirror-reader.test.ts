@@ -347,17 +347,19 @@ describe('mirror-reader regression (C5 zstd, I4 fallback)', () => {
     // payload deliberately contains the zstd magic bytes so the old scanner
     // (slicing [offsets[k], offsets[k+1])) would truncate frame 0. The new
     // scanner decompresses raw.subarray(start) to end, which handles this.
+    //
+    // IMPORTANT: the payloads must be valid mirror JSONL so that foldMirror
+    // can actually produce a run. Plain text would decode fine but yield an
+    // empty run, making the test hollow.
     const { zstdCompressSync } = await import('node:zlib')
-    const frame1Payload = 'run-frames: first frame\n'
-    // Craft a second frame whose compressed bytes include the magic sequence.
-    // Easiest: compress a payload that itself starts with the magic bytes —
-    // the compressed form is unlikely to contain them, so instead we append a
-    // raw magic sequence after frame 1 to simulate a false-positive offset.
+    // Frame 1: the real mirror log lines (valid JSONL).
+    const frame1Payload = mirrorLogLines({ runId: 'run-frames', parent: 'parent-1', prompt: 'multi-frame test' }).join('\n') + '\n'
+    // Frame 2: a second frame whose *decompressed* text contains the zstd
+    // magic bytes (so the magic appears inside the container's byte stream at
+    // an offset that is NOT a frame boundary). This is the adversarial case
+    // that broke the old scanner.
+    const frame2Payload = 'trailing frame with \x28\xb5\x2f\xfd magic\n'
     const f1 = zstdCompressSync(Buffer.from(frame1Payload, 'utf8'))
-    // Build a container: frame1 + frame2, where frame2's *decompressed* text
-    // contains the magic bytes (so the magic appears inside the container's
-    // byte stream at an offset that is NOT a frame boundary).
-    const frame2Payload = 'run-frames: second frame contains \x28\xb5\x2f\xfd magic\n'
     const f2 = zstdCompressSync(Buffer.from(frame2Payload, 'utf8'))
     const container = Buffer.concat([f1, f2])
     assert.ok(container.length > 8)
@@ -373,8 +375,12 @@ describe('mirror-reader regression (C5 zstd, I4 fallback)', () => {
     }])
 
     const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
-    // The scanner must not crash on the multi-frame container.
-    assert.ok(Array.isArray(runs))
+    // The scanner must decode frame 0 without truncation and fold it into a run.
+    assert.equal(runs.length, 1, 'multi-frame container should yield exactly one run')
+    assert.equal(runs[0].sessionId, 'run-frames')
+    // Verify the payload was actually decompressed and folded (not empty).
+    assert.ok(runs[0].steps.length > 0, 'expected decoded steps from multi-frame container')
+    assert.equal(runs[0].steps[0].kind, 'prompt', 'expected prompt step from decoded frame')
   })
 
   it('decodes a single-frame zstd container (baseline)', async () => {

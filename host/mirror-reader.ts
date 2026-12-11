@@ -207,7 +207,7 @@ async function readColdEvents(
  *   unrelated subagent logs are never decompressed.
  */
 export async function listMirrorRuns(
-  sessions: SessionStore,
+  sessions: SessionStore | undefined,
   query: SessionQueryEngine | undefined,
   persistence: SessionPersistence | undefined,
   logger?: Logger,
@@ -216,8 +216,8 @@ export async function listMirrorRuns(
   const runs: MirrorRun[] = []
   const seen = new Set<string>()
 
-  // 1. Live sessions (in-memory).
-  for (const session of sessions.list()) {
+  // 1. Live sessions (in-memory). Skip when the session store is not composed.
+  for (const session of (sessions?.list() ?? [])) {
     try {
       if (parentSessionId !== undefined) {
         const header = session.header as SessionHeader
@@ -240,27 +240,27 @@ export async function listMirrorRuns(
     }
   }
 
+  // Shared persistence snapshot list: loaded once, reused by Pass 2 fallback
+  // and Pass 3 raw scan. Avoids O(N²) disk scans from per-record list() calls
+  // and duplicate decompression in Pass 3.
+  let fallbackSnapshots: readonly { header: { id: unknown }; location?: unknown }[] | undefined
+  const loadFallbackSnapshots = async () => {
+    if (fallbackSnapshots !== undefined) return fallbackSnapshots
+    if (persistence === undefined) return undefined
+    try {
+      fallbackSnapshots = await persistence.list()
+    } catch {
+      fallbackSnapshots = undefined
+    }
+    return fallbackSnapshots
+  }
+
   // 2. Cold/persisted sessions via the sessionQuery corpus (preferred path).
   //    The corpus is live-preferred and format-validated; listSessions gives
   //    cloned headers, readSession replays the full log for non-live ids.
   if (query !== undefined) {
     try {
       const records = await query.listSessions()
-      // Hoist the persistence snapshot list out of the per-record loop: the
-      // in-loop catch would otherwise call persistence.list() once per
-      // rejected session (O(N²) disk scans). One list up front, reused by all
-      // fallback lookups.
-      let fallbackSnapshots: readonly { header: { id: unknown }; location?: unknown }[] | undefined
-      const loadFallbackSnapshots = async () => {
-        if (fallbackSnapshots !== undefined) return fallbackSnapshots
-        if (persistence === undefined) return undefined
-        try {
-          fallbackSnapshots = await persistence.list()
-        } catch {
-          fallbackSnapshots = undefined
-        }
-        return fallbackSnapshots
-      }
       for (const record of records) {
         const header = record.header
         if (seen.has(header.id)) continue
@@ -274,7 +274,10 @@ export async function listMirrorRuns(
             : (await query.readSession(header.id)).events
           if (events === undefined) continue
           const run = foldMirror(header, events)
-          if (run !== undefined) { runs.push(run); seen.add(header.id) }
+          if (run !== undefined) { runs.push(run) }
+          // Mark as seen regardless of fold result: Pass 3 must not
+          // re-decompress this session.
+          seen.add(header.id)
         } catch (error) {
           // The query engine rejects this session (e.g. format validation
           // failure on an artifact written by an older plugin version). Fall
@@ -289,8 +292,10 @@ export async function listMirrorRuns(
                 const events = await readColdEvents(snap.location as { kind: string; path?: string } | undefined, String(header.id), logger)
                 if (events !== undefined) {
                   const run = foldMirror(header, events)
-                  if (run !== undefined) { runs.push(run); seen.add(header.id); fellBack = true }
+                  if (run !== undefined) { runs.push(run); fellBack = true }
                 }
+                // Mark as seen: the fallback already inspected this session.
+                seen.add(header.id)
               }
             } catch { /* persistence fallback also failed; skip */ }
           }
@@ -309,20 +314,24 @@ export async function listMirrorRuns(
   }
 
   // 3. Raw persistence fallback (when the query engine is absent OR rejected
-  //    sessions that the raw reader can still decode leniently).
+  //    sessions that the raw reader can still decode leniently). Reuses the
+  //    snapshot list loaded in Pass 2 when available.
   if (persistence !== undefined) {
     try {
-      const snapshots = await persistence.list()
+      const snapshots = (await loadFallbackSnapshots()) ?? await persistence.list()
       for (const snap of snapshots) {
         const header = snap.header as SessionHeader
         if (seen.has(header.id)) continue
         if (header.origin !== 'subagent' || header.parentSession === undefined) continue
         if (parentSessionId !== undefined && header.parentSession !== parentSessionId) continue
         try {
-          const events = await readColdEvents(snap.location, String(header.id), logger)
+          const events = await readColdEvents(snap.location as { kind: string; path?: string } | undefined, String(header.id), logger)
           if (events === undefined) continue
           const run = foldMirror(header, events)
-          if (run !== undefined) { runs.push(run); seen.add(header.id) }
+          if (run !== undefined) { runs.push(run) }
+          // Mark as seen regardless of fold result: Pass 3 must not
+          // re-decompress this session.
+          seen.add(header.id)
         } catch (error) {
           logger?.warn(
             `subagent-antigravity-acp: cold mirror fold failed for ${String(header.id)}: ${error instanceof Error ? error.message : String(error)}`,
@@ -346,14 +355,14 @@ export async function listMirrorRuns(
  * unknown id).
  */
 export async function readMirrorRun(
-  sessions: SessionStore,
+  sessions: SessionStore | undefined,
   query: SessionQueryEngine | undefined,
   persistence: SessionPersistence | undefined,
   sessionId: string,
   logger?: Logger,
 ): Promise<MirrorRun | undefined> {
-  // Try live first.
-  const session = sessions.get(sessionId as SessionId)
+  // Try live first (skip when the session store is not composed).
+  const session = sessions?.get(sessionId as SessionId)
   if (session !== undefined) {
     try {
       return foldMirror(session.header as SessionHeader, session.snapshotEvents())

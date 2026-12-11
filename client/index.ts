@@ -549,16 +549,11 @@ export function apply(ctx: ClientContext): void {
       transportAcp: 'ACP',
       transportSaving: 'Saving…',
       transportSaved: 'Saved.',
-      presetTitle: 'Workspace permissions',
       presetOff: 'Off',
       presetReadonly: 'Workspace read-only',
       presetGit: 'Workspace + git',
       presetFullAuto: 'Full auto',
       presetInherit: 'Inherit (plugin default)',
-      presetSaving: 'Saving…',
-      presetSaved: 'Saved.',
-      presetHeadlessNote: 'Headless delegations pass these workspace-scoped allow-rules to agy as session-only --settings (never saved to disk). ACP transport uses its own permission prompts instead.',
-      presetAcpNote: 'ACP transport is active: workspace permission presets apply to headless delegations only. agy acp has no --settings flag, so ACP sessions answer permission prompts through the plugin (see the permissionMode setting). Switch to Headless to use presets.',
       permissionPreset: 'Workspace permissions',
       permissionPresetHelp: 'Per-use-case permission preset for headless delegations. "Inherit" uses the plugin-level default. ACP transport ignores this (uses permissionMode instead).',
       mirrorsLoading: 'Loading delegations…',
@@ -793,15 +788,18 @@ function QuotaConfigEntry(props: RowConfigProps) {
     return h('span', { style: { fontSize: 13, color: 'var(--dsw-alias-label-secondary)' } },
       t('quotaThreshold'))
   }
+  // Guard BEFORE rendering QuotaConfigPage: the page calls React hooks
+  // unconditionally, so passing form=undefined would crash on the first
+  // render (hooks after an early return violate Rules of Hooks).
+  if (props.form === undefined) {
+    return h('p', { style: mutedStyle }, t('configLoading'))
+  }
   return h(QuotaConfigPage, { t, form: props.form })
 }
 
-function QuotaConfigPage(props: { t: (key: string) => string; form: ConfigPageForm | undefined }) {
+function QuotaConfigPage(props: { t: (key: string) => string; form: ConfigPageForm }) {
   const { createElement: h } = React
   const { t, form } = props
-  if (form === undefined) {
-    return h('p', { style: mutedStyle }, t('configLoading'))
-  }
   const { state, mutate } = form
   const value = state.value
   const enabled = typeof value?.quotaCheckEnabled === 'boolean' ? value.quotaCheckEnabled : false
@@ -1218,14 +1216,22 @@ function DelegationFooterButton(props: Record<string, unknown>) {
     mirrorsForSession: (id: string) => api.mirrorsForSession(id),
   }), [])
 
+  // Track the latest sessionId in a ref so the async refresh callback can
+  // detect staleness: a slow response from a previous session must not
+  // overwrite the newly active session's runs. A plain `const` captured in
+  // the closure would always equal the current `sessionId` (same render),
+  // making the guard a no-op.
+  const latestSessionRef = React.useRef(sessionId)
+  latestSessionRef.current = sessionId
+
   // Guard against a stale response overwriting fresh state when the session
   // changes mid-flight: capture the sessionId at call time and ignore the
-  // result if it no longer matches.
+  // result if it no longer matches the ref's current value.
   const refresh = React.useCallback(async () => {
     if (!sessionId) { setState({ status: 'ready', runs: [] }); return }
     const requestedSession = sessionId
     const result = await stableApi.mirrorsForSession(requestedSession)
-    if (requestedSession !== sessionId) return // stale: session changed mid-flight
+    if (requestedSession !== latestSessionRef.current) return // stale: session changed mid-flight
     if (!result.ok) { setState({ status: 'error', runs: [], error: result.error }); return }
     setState({ status: 'ready', runs: result.value })
   }, [stableApi, sessionId])

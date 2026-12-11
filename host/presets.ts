@@ -46,6 +46,17 @@ export function validatePermissionPreset(preset: string): asserts preset is Perm
  * confirmations, so the command-level `permissions.allow` rules still
  * govern which commands actually run.
  *
+ * SECURITY: `always-proceed` auto-approves ALL tool confirmations, so the
+ * `permissions.deny` rules are the ONLY enforcement boundary. Each preset
+ * therefore includes explicit deny rules for the operations it must forbid:
+ * - `workspace-readonly`: denies all writes and all commands (read-only).
+ * - `workspace-git`: denies all writes (git commands allowed via allow rule).
+ * - `full-auto`: no deny rules (intentionally unrestricted within workspace).
+ * Verified against agy 1.5.29: deny rules take precedence over allow rules
+ * and over `always-proceed` (e.g. `deny: ["command(*)"]` blocks even
+ * `command(git)` when both are present; `deny: ["write_file(*)"]` blocks
+ * writes even when `read_file` is allowed).
+ *
  * Scoping boundary: the workspace path scopes `read_file`/`write_file` rules,
  * but `command(...)` rules are NOT workspace-scoped — `command(git)` in the
  * `workspace-git` preset matches git invocations from ANY directory, and
@@ -53,6 +64,11 @@ export function validatePermissionPreset(preset: string): asserts preset is Perm
  * arbitrary code (e.g. `git -c core.pager=...`), so `workspace-git` is not a
  * security sandbox; it is a convenience preset for typical git workflows.
  * Use `off` when strict isolation is required.
+ *
+ * Deny rules (`permissions.deny`) ARE enforced globally and take precedence
+ * over allow rules and over `toolPermission: "always-proceed"`. They are the
+ * security boundary for `workspace-readonly` (denies writes + commands) and
+ * `workspace-git` (denies writes). `full-auto` has no deny rules by design.
  *
  * Rule syntax (verified against agy 1.5.29):
  * - `read_file(/path)` — recursive directory read access
@@ -73,17 +89,20 @@ export function buildPresetSettings(preset: PermissionPreset, workspace: string)
   if (trimmed === '') {
     throw new Error('permissionPreset workspace must be a non-empty absolute path')
   }
-  if (!trimmed.startsWith('/')) {
-    // Windows absolute paths (C:\...) are normalized to forward slashes by
-    // the caller; a bare drive letter or relative path is rejected here.
+  // Accept both POSIX absolute paths (/...) and Windows absolute paths
+  // (C:/... or C:\...). A bare drive letter or relative path is rejected.
+  const isPosixAbs = trimmed.startsWith('/')
+  const isWindowsAbs = /^[A-Za-z]:[\\/]/.test(trimmed)
+  if (!isPosixAbs && !isWindowsAbs) {
     throw new Error(`permissionPreset workspace must be an absolute path (got ${JSON.stringify(workspace)})`)
   }
-  const ws = trimmed.replace(/\/+$/, '') || '/'
-  // Escape ')' in the workspace path: rule syntax is `name(arg)`, so an
+  // Normalize: strip trailing slashes (but keep the root '/').
+  const ws = trimmed.replace(/[\/]+$/, '') || (isPosixAbs ? '/' : trimmed)
+  // Escape backslashes FIRST, then ')' — rule syntax is `name(arg)`, so an
   // unescaped ')' would close the argument early and inject additional
-  // rules. Backslash-escape is the conservative choice; agy's rule parser
-  // tolerates it (the arg is matched as a literal string prefix otherwise).
-  const wsEscaped = ws.replace(/\)/g, '\\)')
+  // rules. Order matters: escaping ')' first would turn a literal '\)' into
+  // '\\)' (escaped backslash + unescaped paren), breaking the escape.
+  const wsEscaped = ws.replace(/\\/g, '\\\\').replace(/\)/g, '\\)')
 
   switch (preset) {
     case 'workspace-readonly':
@@ -91,6 +110,9 @@ export function buildPresetSettings(preset: PermissionPreset, workspace: string)
         toolPermission: 'always-proceed',
         permissions: {
           allow: [`read_file(${wsEscaped})`],
+          // SECURITY: deny all writes and all shell commands. Without these,
+          // `always-proceed` would auto-approve write_file and command tools.
+          deny: ['write_file(*)', 'command(*)'],
         },
       }
 
@@ -102,6 +124,11 @@ export function buildPresetSettings(preset: PermissionPreset, workspace: string)
             `read_file(${wsEscaped})`,
             'command(git)',
           ],
+          // SECURITY: deny all file writes. Git commands are allowed above;
+          // all other shell commands are soft-denied by agy's default
+          // request-review mode for unlisted commands (no explicit deny
+          // needed for non-git commands — they fall through to the default).
+          deny: ['write_file(*)'],
         },
       }
 
