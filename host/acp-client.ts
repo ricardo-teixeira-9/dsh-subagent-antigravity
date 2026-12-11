@@ -379,12 +379,14 @@ export class AcpClient {
    */
   async close(): Promise<void> {
     if (this.closed) return;
-    this.closed = true;
 
-    // Try to close the session cleanly
+    // Close the session BEFORE marking closed so the session/close
+    // request is not rejected by the closed guard.
     if (this.activeSessionId) {
       await this.closeSession().catch(() => {});
     }
+
+    this.closed = true;
 
     // Reject all pending requests
     for (const [id, entry] of this.pending) {

@@ -434,6 +434,8 @@ export class AcpAntigravityProvider implements SubagentProvider {
       },
       teardown: async () => {
         await client.close().catch(() => {})
+        // Already exited normally — nothing to kill or wait for.
+        if (child.exitCode !== null || child.signalCode !== null) return
         // Ensure process is dead
         if (!child.killed) {
           child.kill('SIGTERM')
