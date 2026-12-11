@@ -423,6 +423,51 @@ export class AntigravityUseCasesService extends TypertRemoteService {
     return listMirrorRuns(this.ctx.sessions, this.ctx.get('sessionQuery') as SessionQueryEngine | undefined, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, this.ctx.logger?.('subagent-antigravity-acp'))
   }
 
+  /**
+   * Diagnostic: report exactly what the cold-read path sees, so an empty
+   * delegation panel can be told apart from a broken reader. Returns the
+   * resolved-service flags, the corpus listing size, and how many entries
+   * match the subagent/parent filter — never throws.
+   */
+  @Remote('mirrorDiagnostics')
+  async mirrorDiagnostics(parentSessionId?: string): Promise<Record<string, unknown>> {
+    const query = this.ctx.get('sessionQuery') as SessionQueryEngine | undefined
+    const persistence = this.ctx.get('sessionPersistence') as SessionPersistence | undefined
+    const out: Record<string, unknown> = {
+      hasSessionQuery: query !== undefined,
+      hasSessionPersistence: persistence !== undefined,
+      liveSessions: this.ctx.sessions.list().length,
+    }
+    if (query !== undefined) {
+      try {
+        const records = await query.listSessions()
+        out.corpusCount = records.length
+        const subagents = records.filter(r => r.header.origin === 'subagent')
+        out.subagentCount = subagents.length
+        if (parentSessionId !== undefined) {
+          out.matchingParentCount = subagents.filter(r => r.header.parentSession === parentSessionId).length
+        }
+        out.sampleHeaders = records.slice(0, 5).map(r => ({
+          id: r.header.id, origin: r.header.origin ?? null,
+          parentSession: r.header.parentSession ?? null, live: r.live,
+        }))
+      } catch (error) {
+        out.corpusError = error instanceof Error ? error.message : String(error)
+      }
+    }
+    if (persistence !== undefined) {
+      try {
+        const snapshots = await persistence.list()
+        out.persistenceCount = snapshots.length
+        const subagents = snapshots.filter(s => (s.header as { origin?: string }).origin === 'subagent')
+        out.persistenceSubagentCount = subagents.length
+      } catch (error) {
+        out.persistenceError = error instanceof Error ? error.message : String(error)
+      }
+    }
+    return out
+  }
+
   /** List ACP mirror runs delegated from one parent session (footer window). */
   @Remote('mirrorsForSession')
   async mirrorsForSession(parentSessionId: string): Promise<readonly MirrorRun[]> {
