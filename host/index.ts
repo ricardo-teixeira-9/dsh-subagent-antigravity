@@ -165,7 +165,7 @@ class DelegatingProvider implements SubagentProvider {
  * Host service for the Antigravity use-case catalog and delegation provider.
  */
 export class AntigravityUseCasesService extends TypertRemoteService {
-  static inject = ['subagents', 'subprocess', 'storageDomain', 'sessions', 'sessionPersistence']
+  static inject = ['subagents', 'subprocess', 'storageDomain', 'sessions', 'sessionPersistence', 'sessionQuery']
 
   static Config: z<{
     providerName?: string; command?: string; mode?: string; model?: string; effort?: string
