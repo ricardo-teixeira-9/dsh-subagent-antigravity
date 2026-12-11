@@ -76,6 +76,15 @@ The npm name `dsh-subagent-antigravity` is taken (PipeDream941 published 0.1.0 u
 
 ckanner rejects Windows (POSIX process groups). If our plugin works on Windows, document it; if not, decide whether to add it (process-group supervision is the blocker).
 
+## 10. UI design improvements
+
+Polish pass for the plugin card, quota box, and delegation panel, seeded by the 2026-12-11 e2e review findings:
+
+- Localize the hardcoded `'collapse'` / `'expand'` labels in `DelegationFooterButton` (`client/index.ts`) and reset panel state to `'loading'` when reopened under a different session (avoids a stale-session flash).
+- Quota box save flow: clear the `selfSaveRef` latch on no-op saves so a later external change still refreshes the "Saved." flash; wrap `form.mutate` in `try/finally` so `busy` and the latch cannot stick when the host write rejects; show a real validation message (distinct from the revision-conflict error) when the threshold/TTL inputs are invalid.
+- Lazy-load mirror steps: `listMirrorRuns` currently embeds full `answer` payloads (up to `MAX_MIRROR_CHARS`, 16 MiB per run) even when every card is collapsed. Switch the client to fetch steps through the existing `mirrorSteps` RPC on expand, or cap the list-view payload.
+- Holistic design pass over the subagents tab: delegation cards, session mirror timeline, and quota box — consistent spacing, typography, breach highlighting, and dark/light theme alignment with the DSH web GUI.
+
 ## Done / not planned
 
 - Pre-delegation quota gate — **done** (v0.4.0, the plugin's standout feature).
@@ -87,3 +96,14 @@ ckanner rejects Windows (POSIX process groups). If our plugin works on Windows, 
   - Client panel shows ACP badge when active.
   - 91 tests covering protocol, mirror, presets, quota, and provider lifecycle.
   - Still TODO: per-session Git worktrees, native login helper, DSH conversation view integration.
+- End-to-end verification of the headless delegation path — **done** (2026-12-11).
+  - Full e2e run through the `subagent_agy` tool: use-case routing (gemini-4-neon), workspace-git
+    permission preset, and the headless one-shot argv assembly all verified against the live server.
+  - Independent Antigravity review of the branch returned verdict APPROVE (103/103 tests, clean
+    typecheck, no critical findings).
+  - Quota guardrail verified live: with usage above the 15% threshold the gate raised the approval
+    ask (`approval/asked` + `approval/decided` audit pair in the durable session log), and a
+    rejection fail-closed the delegation with no `agy` child spawned.
+  - Known behavior: a failing quota probe fails open by design (`host/quota.ts`), so a transient
+    `agy usage` failure lets the delegation through silently; see roadmap item 5 for the hardening
+    direction (record the check result; never fall back silently).
