@@ -97,7 +97,12 @@ export class AcpAntigravityProvider implements SubagentProvider {
   readonly capabilities = NO_START_CAPABILITIES
   readonly inheritsParentContext = false
 
-  constructor(private readonly deps: AcpProviderDeps, private readonly config: AcpProviderConfig) {
+  private readonly deps: AcpProviderDeps
+  private readonly config: AcpProviderConfig
+
+  constructor(deps: AcpProviderDeps, config: AcpProviderConfig) {
+    this.deps = deps
+    this.config = config
     this.name = config.providerName
   }
 
@@ -156,7 +161,7 @@ export class AcpAntigravityProvider implements SubagentProvider {
     const args: string[] = ['acp', '--stdio']
     if (model !== undefined && model !== '') args.push('--model', model)
     if (effort !== undefined && effort !== '') args.push('--effort', effort)
-    if (mode !== undefined && mode !== '') args.push('--mode', mode)
+    // agy acp has no --mode flag; mode is a headless-only concept.
     if (sandbox) args.push('--sandbox')
     args.push(...this.config.extraArgs)
     return args
