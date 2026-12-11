@@ -428,6 +428,10 @@ export class AntigravityUseCasesService extends TypertRemoteService {
    * delegation panel can be told apart from a broken reader. Returns the
    * resolved-service flags, the corpus listing size, and how many entries
    * match the subagent/parent filter — never throws.
+   *
+   * TEMP: also traces the fold for each matching session (descriptor event
+   * presence, event counts, fold outcome) and writes the whole payload to
+   * /tmp/antigravity-mirror-diag.json so it can be read without a screenshot.
    */
   @Remote('mirrorDiagnostics')
   async mirrorDiagnostics(parentSessionId?: string): Promise<Record<string, unknown>> {
@@ -445,7 +449,45 @@ export class AntigravityUseCasesService extends TypertRemoteService {
         const subagents = records.filter(r => r.header.origin === 'subagent')
         out.subagentCount = subagents.length
         if (parentSessionId !== undefined) {
-          out.matchingParentCount = subagents.filter(r => r.header.parentSession === parentSessionId).length
+          const matching = subagents.filter(r => r.header.parentSession === parentSessionId)
+          out.matchingParentCount = matching.length
+          // TEMP: trace the fold for each matching session.
+          const traces: Array<Record<string, unknown>> = []
+          for (const record of matching) {
+            const trace: Record<string, unknown> = {
+              id: String(record.header.id),
+              live: record.live,
+            }
+            try {
+              const events = record.live
+                ? undefined
+                : (await query.readSession(record.header.id as never)).events
+              trace.eventsFromQuery = events === undefined ? 'skipped-live' : events.length
+              if (events !== undefined) {
+                const descriptor = events.find(e => e.type === 'subagent/descriptor')
+                trace.hasDescriptor = descriptor !== undefined
+                const data = (descriptor?.data ?? {}) as { provider?: unknown }
+                trace.descriptorProvider = typeof data.provider === 'string' ? data.provider : String(data.provider)
+                trace.eventTypes = [...new Set(events.map(e => String(e.type)))].slice(0, 12)
+              }
+              // Also check the live in-memory store for this id.
+              const liveSession = this.ctx.sessions.get(record.header.id as never)
+              trace.inLiveStore = liveSession !== undefined
+              if (liveSession !== undefined) {
+                const liveEvents = liveSession.snapshotEvents()
+                const desc = liveEvents.find(e => e.type === 'subagent/descriptor')
+                trace.liveEventCount = liveEvents.length
+                trace.liveHasDescriptor = desc !== undefined
+                trace.liveDescriptorProvider = desc !== undefined
+                  ? String(((desc.data ?? {}) as { provider?: unknown }).provider)
+                  : null
+              }
+            } catch (error) {
+              trace.traceError = error instanceof Error ? error.message : String(error)
+            }
+            traces.push(trace)
+          }
+          out.foldTraces = traces
         }
         out.sampleHeaders = records.slice(0, 5).map(r => ({
           id: r.header.id, origin: r.header.origin ?? null,
@@ -464,6 +506,14 @@ export class AntigravityUseCasesService extends TypertRemoteService {
       } catch (error) {
         out.persistenceError = error instanceof Error ? error.message : String(error)
       }
+    }
+    // TEMP: write the payload to disk so it can be read without a screenshot.
+    try {
+      const { writeFile } = await import('node:fs/promises')
+      await writeFile('/tmp/antigravity-mirror-diag.json', JSON.stringify(out, null, 2), 'utf8')
+      out.diagFileWritten = true
+    } catch {
+      out.diagFileWritten = false
     }
     return out
   }
