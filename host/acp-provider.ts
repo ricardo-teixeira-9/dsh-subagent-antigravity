@@ -52,6 +52,23 @@ export interface AcpProviderDeps {
    */
   quotaGate?: QuotaGate
   /**
+   * Optional DSH approval seam (`ctx.get('approval')`). Used when
+   * `permissionMode: 'ask'` to raise a per-tool permission card. The shape
+   * mirrors the quota gate's {@link import('./quota.ts').QuotaApprovalRequester}:
+   * `request({agent, toolName, reason, displayReason, signal})` resolves to a
+   * closed outcome vocabulary. When the channel is missing or the ask fails,
+   * `'ask'` degrades to fail-closed (deny), matching the quota gate.
+   */
+  approval?: {
+    request(ask: {
+      agent: object
+      toolName: string
+      reason: string
+      displayReason: Readonly<Record<string, string>>
+      signal: AbortSignal
+    }): Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'>
+  }
+  /**
    * Spawn the `agy acp --stdio` process with bidirectional pipe stdio.
    * Returns the child process and its stdin/stdout streams.
    */
@@ -80,6 +97,14 @@ export interface AcpProviderConfig {
   readonly maxOutputBytes: number
   /** Grace period for process termination in ms. */
   readonly graceMs: number
+  /**
+   * How to answer the agent's `session/request_permission` prompts.
+   * - `'auto-allow'`: approve every tool permission automatically (default).
+   * - `'auto-deny'`: reject every tool permission automatically.
+   * - `'ask'`: raise a DSH approval card for each prompt (fail-closed when
+   *   no approval channel is available, matching the quota gate).
+   */
+  readonly permissionMode: 'auto-allow' | 'auto-deny' | 'ask'
 }
 
 // ─── Provider ────────────────────────────────────────────────────────────────
@@ -156,12 +181,11 @@ export class AcpAntigravityProvider implements SubagentProvider {
     return { model: this.config.model, effort: this.config.effort, mode: this.config.mode, sandbox: false }
   }
 
-  /** Build the `agy acp` argv for this delegation. */
-  private buildArgs(model: string, effort: string, mode: string, sandbox: boolean): string[] {
+  /** Build the `agy acp` argv for this delegation. Model/effort are NOT
+   *  accepted as CLI flags by `agy acp` — they are passed as `session/new`
+   *  params instead (see attempt()). */
+  private buildArgs(sandbox: boolean): string[] {
     const args: string[] = ['acp', '--stdio']
-    if (model !== undefined && model !== '') args.push('--model', model)
-    if (effort !== undefined && effort !== '') args.push('--effort', effort)
-    // agy acp has no --mode flag; mode is a headless-only concept.
     if (sandbox) args.push('--sandbox')
     args.push(...this.config.extraArgs)
     return args
@@ -192,7 +216,40 @@ export class AcpAntigravityProvider implements SubagentProvider {
     // Resolve the executable
     const executable = await this.deps.resolveExecutable(this.config.command, undefined, request.signal)
     const { model, effort, mode, sandbox } = this.route(request)
-    const args = this.buildArgs(model, effort, mode, sandbox)
+    const args = this.buildArgs(sandbox)
+
+    // Permission handler policy: auto-allow picks the first allow option,
+    // auto-deny cancels, ask raises a DSH approval card (fail-closed when
+    // the approval channel is unavailable).
+    const resolvePermission = async (req: {
+      toolCall: { name?: string; title?: string; kind?: string; args?: unknown }
+      options: Array<{ optionId: string; name: string; kind?: string }>
+    }): Promise<{ optionId: string } | null> => {
+      const allowOption = req.options.find(o => o.kind?.startsWith('allow') || o.optionId === 'allow')
+      if (this.config.permissionMode === 'auto-deny') return null
+      if (this.config.permissionMode === 'ask') {
+        const approval = this.deps.approval
+        if (approval === undefined) return null // fail closed: no channel
+        const toolLabel = req.toolCall.name ?? req.toolCall.title ?? 'unknown tool'
+        let outcome: 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
+        try {
+          outcome = await approval.request({
+            agent: request.parent as object,
+            toolName: `${this.config.providerName}:acp-tool`,
+            reason: `Antigravity ACP subagent requests tool permission: ${toolLabel} (task: ${request.label ?? prompt.slice(0, 80)}).`,
+            displayReason: {
+              en: `The Antigravity subagent wants to run "${toolLabel}". Allow this tool call?`,
+              pt: `O subagente Antigravity quer executar "${toolLabel}". Permitir esta chamada de ferramenta?`,
+            },
+            signal: request.signal,
+          })
+        } catch {
+          outcome = 'unavailable'
+        }
+        return outcome === 'allowed-once' && allowOption !== undefined ? { optionId: allowOption.optionId } : null
+      }
+      return allowOption ? { optionId: allowOption.optionId } : null
+    }
 
     // Spawn the ACP process
     const { process: child, client } = this.deps.spawnAcpProcess({
@@ -202,6 +259,9 @@ export class AcpAntigravityProvider implements SubagentProvider {
       env: this.agyEnv(),
       signal: request.signal,
     })
+
+    // Wire the permission policy now that the client exists.
+    client.setPermissionHandler(async req => resolvePermission(req as never))
 
     let cancelled = false
     const onAbort = () => {
@@ -217,9 +277,17 @@ export class AcpAntigravityProvider implements SubagentProvider {
     // Accumulated output and tool call log for this turn
     const outputChunks: string[] = []
     const toolCalls: string[] = []
+    /** toolCallId → summary line, keyed so tool_call_update updates in place. */
+    const toolCallsById = new Map<string, string>()
     const thoughts: string[] = []
     let lastUsage: AcpUsageUpdate | null = null
     let byteCount = 0
+
+    const formatToolLine = (call: { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string }): string => {
+      const label = call.name ?? call.title ?? call.kind ?? 'unknown'
+      const status = call.status ?? 'pending'
+      return `[tool ${status}] ${label}`
+    }
 
     // Register streaming handler
     client.onSessionUpdate((update: AcpSessionUpdate) => {
@@ -246,10 +314,12 @@ export class AcpAntigravityProvider implements SubagentProvider {
           }
           break
         }
-        case 'tool_call': {
-          const toolCall = update as { title?: string; kind?: string; status?: string }
-          const desc = `[tool_call] ${toolCall.title ?? toolCall.kind ?? 'unknown'} (${toolCall.status ?? 'pending'})`
-          toolCalls.push(desc)
+        case 'tool_call':
+        case 'tool_call_update': {
+          const call = update as { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string }
+          const id = call.toolCallId ?? `anon-${toolCallsById.size}`
+          const line = formatToolLine(call)
+          toolCallsById.set(id, line)
           break
         }
         case 'plan': {
@@ -273,13 +343,17 @@ export class AcpAntigravityProvider implements SubagentProvider {
         // 1. Initialize
         await client.initialize()
 
-        // 2. Create session
-        const session = await client.createSession(cwd)
+        // 2. Create session — model/effort are session/new params, not CLI flags
+        const session = await client.createSession(cwd, [], {
+          ...(model === '' ? {} : { model }),
+          ...(effort === '' ? {} : { effort }),
+        })
 
-        // 3. Send prompt and wait for response
-        const responseText = await client.prompt(prompt, {
+        // 3. Send prompt and wait for the turn-complete response
+        const turn = await client.prompt(prompt, {
           sessionId: session.sessionId,
           timeoutMs: this.config.printTimeoutMs || undefined,
+          onUpdate: update => { /* already handled via onSessionUpdate above */ void update },
         })
 
         // 4. Close session
@@ -289,15 +363,26 @@ export class AcpAntigravityProvider implements SubagentProvider {
           return { output: [], stopReason: 'aborted' }
         }
 
-        // Build output blocks
-        const blocks: { type: 'text'; text: string }[] = []
-        if (responseText !== '') {
-          blocks.push({ type: 'text', text: responseText })
+        // Abnormal stop reasons → error, not silent empty success
+        const stopReason = turn.stopReason ?? 'end_turn'
+        if (stopReason !== 'end_turn') {
+          return {
+            output: [],
+            stopReason: 'error',
+            diagnostic: `ACP turn ended with stopReason=${stopReason}${turn.text === '' ? '' : `: ${clip(turn.text)}`}`,
+          }
         }
 
-        // Append tool call summary if any
-        if (toolCalls.length > 0) {
-          blocks.push({ type: 'text', text: '\n--- Tool Activity ---\n' + toolCalls.join('\n') })
+        // Build output blocks
+        const blocks: { type: 'text'; text: string }[] = []
+        if (turn.text !== '') {
+          blocks.push({ type: 'text', text: turn.text })
+        }
+
+        // Append tool activity summary (deduped by toolCallId)
+        const activityLines = [...toolCallsById.values(), ...toolCalls]
+        if (activityLines.length > 0) {
+          blocks.push({ type: 'text', text: '\n--- Tool Activity ---\n' + activityLines.join('\n') })
         }
 
         return { output: blocks, stopReason: 'completed' }
@@ -328,7 +413,8 @@ export class AcpAntigravityProvider implements SubagentProvider {
         return blocks
       },
       collectDiagnostic: () => {
-        if (toolCalls.length > 0) return toolCalls.join('\n')
+        const activityLines = [...toolCallsById.values(), ...toolCalls]
+        if (activityLines.length > 0) return activityLines.join('\n')
         if (lastUsage) return `quota: ${lastUsage.used}/${lastUsage.size ?? '?'}`
         return undefined
       },

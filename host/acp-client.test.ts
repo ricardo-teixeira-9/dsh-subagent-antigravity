@@ -180,8 +180,9 @@ describe('AcpClient', () => {
     // Send the final response
     sendResponse(stdout, promptRequest.id, { stopReason: 'end_turn' })
 
-    const text = await promptPromise
-    assert.equal(text, 'Hello world!')
+    const result = await promptPromise
+    assert.equal(result.text, 'Hello world!')
+    assert.equal(result.stopReason, 'end_turn')
   })
 
   it('should handle timeout on slow requests', async () => {
@@ -231,10 +232,11 @@ describe('AcpClient', () => {
       })
     })
 
-    const msg = response as { id: number; result?: { optionId: string }; error?: { message: string } }
+    const msg = response as { id: number; result?: { outcome: { outcome: string; optionId?: string } }; error?: { message: string } }
     assert.equal(msg.id, 999)
     assert.ok(msg.result)
-    assert.equal(msg.result!.optionId, 'allow')
+    assert.equal(msg.result!.outcome.outcome, 'selected')
+    assert.equal(msg.result!.outcome.optionId, 'allow')
     assert.ok(permissionReceived)
   })
 

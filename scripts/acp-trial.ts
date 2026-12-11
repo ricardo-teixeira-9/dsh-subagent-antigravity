@@ -43,8 +43,8 @@ const deps: import('../host/acp-provider.ts').AcpProviderDeps = {
       if (text) console.error(`[agy stderr] ${text.slice(0, 500)}`)
     })
     // Log raw ACP JSON-RPC traffic for debugging.
-    client.onStdinChunk = (data: string) => console.log(`[ACP →] ${data.slice(0, 500)}`)
-    client.onStdoutChunk = (data: string) => console.log(`[ACP ←] ${data.slice(0, 500)}`)
+    client.onStdinChunk = (data: string) => console.log(`[ACP →] ${data.slice(0, 4000)}`)
+    client.onStdoutChunk = (data: string) => console.log(`[ACP ←] ${data.slice(0, 4000)}`)
     return { process: child, client }
   },
 }
@@ -59,6 +59,7 @@ const config: import('../host/acp-provider.ts').AcpProviderConfig = {
   printTimeoutMs: 300_000,
   maxOutputBytes: 1024 * 1024,
   graceMs: 5_000,
+  permissionMode: 'auto-allow',
 }
 
 const request = {

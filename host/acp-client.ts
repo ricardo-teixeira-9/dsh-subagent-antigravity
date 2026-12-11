@@ -8,20 +8,21 @@
  * Protocol reference: https://agentclientprotocol.com/protocol/v1/overview
  */
 import type { Writable, Readable } from 'node:stream';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 
 // ─── Protocol types ──────────────────────────────────────────────────────────
 
 export interface AcpJsonRpcRequest {
   jsonrpc: '2.0';
-  id: number;
+  id: number | string;
   method: string;
   params?: Record<string, unknown>;
 }
 
 export interface AcpJsonRpcResponse {
   jsonrpc: '2.0';
-  id: number;
+  id: number | string;
   result?: unknown;
   error?: { code: number; message: string; data?: unknown };
 }
@@ -63,10 +64,13 @@ export interface AcpSessionUpdate {
 export interface AcpPermissionRequest {
   sessionId: string;
   toolCall: {
+    sessionUpdate?: string;
     toolCallId: string;
+    name?: string;
     title?: string;
     kind?: string;
     status?: string;
+    args?: unknown;
     rawInput?: unknown;
     content?: unknown[];
     locations?: unknown[];
@@ -84,6 +88,22 @@ export interface AcpUsageUpdate {
 export type AcpNotificationHandler = (method: string, params: Record<string, unknown>) => void;
 export type AcpSessionUpdateHandler = (update: AcpSessionUpdate) => void;
 export type AcpPermissionHandler = (request: AcpPermissionRequest) => Promise<{ optionId: string } | null>;
+
+/** Result of a completed `session/prompt` turn. */
+export interface AcpPromptResult {
+  /** Accumulated agent message text for the turn. */
+  text: string;
+  /** `end_turn` = normal completion; also `refusal`, `cancelled`, `max_tokens`. */
+  stopReason?: string;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    cachedReadTokens?: number;
+    cachedWriteTokens?: number;
+    thoughtTokens?: number;
+    totalTokens?: number;
+  };
+}
 
 // ─── Error types ─────────────────────────────────────────────────────────────
 
@@ -147,7 +167,7 @@ export class AcpClient {
   private readonly onExit: ((code: number | null, signal: string | null) => void) | undefined;
 
   private nextId = 1;
-  private readonly pending = new Map<number, {
+  private readonly pending = new Map<number | string, {
     resolve: (value: unknown) => void;
     reject: (reason: Error) => void;
     timer: ReturnType<typeof setTimeout>;
@@ -163,6 +183,10 @@ export class AcpClient {
   public capabilities: AcpInitializeResult | null = null;
   /** Current active session ID, if any. */
   public activeSessionId: string | null = null;
+
+  /** Optional debug hooks for raw JSON-RPC traffic (used by trial scripts). */
+  public onStdinChunk: ((data: string) => void) | null = null;
+  public onStdoutChunk: ((data: string) => void) | null = null;
 
   constructor(options: AcpClientOptions) {
     this.stdin = options.stdin;
@@ -208,23 +232,40 @@ export class AcpClient {
     return result;
   }
 
-  /** Create a new session via `session/new`. */
-  async createSession(cwd: string, mcpServers?: unknown[]): Promise<AcpSessionInfo> {
-    const result = await this.request<AcpSessionInfo>('session/new', {
+  /** Create a new session via `session/new`. The agent accepts optional
+   *  `model` and `effort` params selecting the session's model/effort tier
+   *  (see `models.availableModels` in the result). */
+  async createSession(
+    cwd: string,
+    mcpServers?: unknown[],
+    modelOptions?: { model?: string; effort?: string },
+  ): Promise<AcpSessionInfo> {
+    const params: Record<string, unknown> = {
       cwd,
       mcpServers: mcpServers ?? [],
-    });
+    };
+    if (modelOptions?.model) params.model = modelOptions.model;
+    if (modelOptions?.effort) params.effort = modelOptions.effort;
+    const result = await this.request<AcpSessionInfo>('session/new', params);
     this.activeSessionId = result.sessionId;
     return result;
   }
 
   /** Load an existing session via `session/load`. */
-  async loadSession(sessionId: string, cwd: string, mcpServers?: unknown[]): Promise<AcpSessionInfo> {
-    const result = await this.request<AcpSessionInfo>('session/load', {
+  async loadSession(
+    sessionId: string,
+    cwd: string,
+    mcpServers?: unknown[],
+    modelOptions?: { model?: string; effort?: string },
+  ): Promise<AcpSessionInfo> {
+    const params: Record<string, unknown> = {
       sessionId,
       cwd,
       mcpServers: mcpServers ?? [],
-    });
+    };
+    if (modelOptions?.model) params.model = modelOptions.model;
+    if (modelOptions?.effort) params.effort = modelOptions.effort;
+    const result = await this.request<AcpSessionInfo>('session/load', params);
     this.activeSessionId = sessionId;
     return result;
   }
@@ -232,11 +273,12 @@ export class AcpClient {
   /**
    * Send a prompt to the active session and stream the response.
    *
-   * Registers a temporary session-update handler that collects chunks until
-   * the turn completes (no explicit "turn complete" notification in ACP v1 —
-   * we rely on the process/stream ending or a timeout).
+   * Registers a temporary session-update handler that collects agent message
+   * chunks. The turn completes when the `session/prompt` RPC resolves — the
+   * agent sends its final `stopReason` there (`end_turn` = normal completion,
+   * `refusal` / `cancelled` / `max_tokens` = abnormal).
    *
-   * @returns The accumulated text content from the turn.
+   * @returns The accumulated text plus the stop reason and usage.
    */
   async prompt(
     text: string,
@@ -245,7 +287,7 @@ export class AcpClient {
       onUpdate?: (update: AcpSessionUpdate) => void;
       timeoutMs?: number;
     },
-  ): Promise<string> {
+  ): Promise<AcpPromptResult> {
     const sessionId = options?.sessionId ?? this.activeSessionId;
     if (!sessionId) {
       throw new AcpError('No active session. Call createSession() or loadSession() first.', -32600);
@@ -269,22 +311,22 @@ export class AcpClient {
     this.sessionUpdateHandlers.push(handler);
 
     try {
-      // Send the prompt request (don't await the full response here —
-      // the agent streams updates before the response arrives)
-      const promptPromise = this.request<Record<string, unknown>>('session/prompt', {
+      // Send the prompt request and wait for the turn-complete response.
+      const result = await this.request<Record<string, unknown>>('session/prompt', {
         sessionId,
         prompt: [{ type: 'text', text }],
       }, timeoutMs);
 
-      // Wait for the prompt response (which signals turn completion)
-      await promptPromise;
+      return {
+        text: chunks.join(''),
+        stopReason: typeof result?.stopReason === 'string' ? result.stopReason : undefined,
+        usage: result?.usage as AcpPromptResult['usage'] | undefined,
+      };
     } finally {
       // Remove the temporary handler
       const idx = this.sessionUpdateHandlers.indexOf(handler);
       if (idx >= 0) this.sessionUpdateHandlers.splice(idx, 1);
     }
-
-    return chunks.join('');
   }
 
   /** Cancel the current prompt turn via `session/cancel` notification. */
@@ -394,6 +436,7 @@ export class AcpClient {
   private writeLine(message: AcpMessage): void {
     try {
       const json = JSON.stringify(message);
+      if (this.onStdinChunk) this.onStdinChunk(json);
       this.stdin.write(json + '\n');
     } catch (err) {
       // Stream write failed — process likely dead
@@ -403,6 +446,7 @@ export class AcpClient {
 
   /** Process incoming data from stdout, splitting on newlines. */
   private onData(chunk: string): void {
+    if (this.onStdoutChunk) this.onStdoutChunk(chunk);
     this.buffer += chunk;
 
     // Process complete lines
@@ -486,18 +530,22 @@ export class AcpClient {
   private async handleClientRequest(request: AcpJsonRpcRequest): Promise<void> {
     const { id, method, params } = request;
 
-    if (method === 'session/request_permission' && this.permissionHandler) {
+    if (method === 'session/request_permission') {
       try {
         const permissionReq = params as unknown as AcpPermissionRequest;
-        const result = await this.permissionHandler(permissionReq);
-        if (result) {
-          this.writeLine({ jsonrpc: '2.0', id, result } as AcpJsonRpcResponse);
+        let result: { outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } };
+        if (this.permissionHandler) {
+          const handlerResult = await this.permissionHandler(permissionReq);
+          if (handlerResult && handlerResult.optionId) {
+            result = { outcome: { outcome: 'selected', optionId: handlerResult.optionId } };
+          } else {
+            result = { outcome: { outcome: 'cancelled' } };
+          }
         } else {
-          this.writeLine({
-            jsonrpc: '2.0', id,
-            error: { code: -32000, message: 'Permission denied by user' },
-          } as AcpJsonRpcResponse);
+          // No handler registered — fail closed (deny)
+          result = { outcome: { outcome: 'cancelled' } };
         }
+        this.writeLine({ jsonrpc: '2.0', id, result } as AcpJsonRpcResponse);
       } catch (err) {
         this.writeLine({
           jsonrpc: '2.0', id,
@@ -565,8 +613,6 @@ export function spawnAcpProcess(options: AcpClientSpawnOptions): {
   client: AcpClient;
   process: import('node:child_process').ChildProcess;
 } {
-  const { spawn } = require('node:child_process') as typeof import('node:child_process');
-
   const args = ['acp', '--stdio', ...(options.extraArgs ?? [])];
   const child = spawn(options.command ?? 'agy', args, {
     cwd: options.cwd,

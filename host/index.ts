@@ -10,13 +10,14 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import { Context, Service, type Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { RemoteError, Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { AntigravityProvider, type ProviderConfig } from './provider.ts'
-import { AcpAntigravityProvider, type AcpProviderConfig } from './acp-provider.ts'
+import { AcpAntigravityProvider, type AcpProviderConfig, type AcpProviderDeps } from './acp-provider.ts'
 import { AcpClient } from './acp-client.ts'
 import { ModelCatalog } from './models.ts'
 import { QuotaGate, type QuotaGateConfig, type QuotaStatus } from './quota.ts'
@@ -72,6 +73,8 @@ export interface Config {
   readonly graceMs: number
   /** Transport mode: 'headless' (one-shot agy -p) or 'acp' (persistent agy acp --stdio). */
   readonly transport: Volatile<string>
+  /** How the ACP transport answers the agent's session/request_permission prompts. */
+  readonly permissionMode: Volatile<string>
   /** Live-editable from the Plugins page; the runtime reads them through `.get()`. */
   readonly quotaCheckEnabled: Volatile<boolean>
   readonly quotaUsageThresholdPercent: Volatile<number>
@@ -120,6 +123,7 @@ export class AntigravityUseCasesService extends TypertRemoteService {
     providerName?: string; command?: string; mode?: string; model?: string; effort?: string
     extraArgs?: string[]; printTimeoutMs?: number; maxOutputBytes?: number; graceMs?: number
     transport?: 'headless' | 'acp'
+    permissionMode?: 'auto-allow' | 'auto-deny' | 'ask'
     quotaCheckEnabled?: boolean; quotaUsageThresholdPercent?: number; quotaCacheTtlMs?: number
   }, Config> = z.object({
     providerName: z.string().default('antigravity'),
@@ -132,6 +136,10 @@ export class AntigravityUseCasesService extends TypertRemoteService {
     maxOutputBytes: z.number().default(16 * 1024 * 1024),
     graceMs: z.number().default(5_000),
     transport: z.string().default('headless').volatile(),
+    // How the ACP transport answers the agent's session/request_permission
+    // prompts: auto-allow (default), auto-deny, or ask (raises a DSH approval
+    // card per prompt; fails closed when no approval channel is available).
+    permissionMode: z.string().pattern(/^(auto-allow|auto-deny|ask)$/).default('auto-allow').volatile(),
     // Pre-delegation quota gate: before each delegation, probe `agy usage`
     // and ask the user for one-shot permission (through ctx.approval) when
     // any quota bucket's usage is at or above the threshold percent.
@@ -240,14 +248,15 @@ export class AntigravityUseCasesService extends TypertRemoteService {
             printTimeoutMs: config.printTimeoutMs,
             maxOutputBytes: config.maxOutputBytes,
             graceMs: config.graceMs,
+            permissionMode: config.permissionMode.get() as AcpProviderConfig['permissionMode'],
           }
           this.providerDisposal = ctx.subagents.registerProvider(new AcpAntigravityProvider(
             {
               resolveExecutable: (command, env, signal) => ctx.subprocess.resolveExecutable(command, env, signal),
               useCases,
               quotaGate: this.quotaGate,
+              approval: ctx.get('approval') as AcpProviderDeps['approval'],
               spawnAcpProcess: (opts) => {
-                const { spawn } = require('node:child_process') as typeof import('node:child_process')
                 const child = spawn(opts.executable, opts.args, {
                   cwd: opts.cwd,
                   stdio: ['pipe', 'pipe', 'pipe'],
