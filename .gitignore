@@ -1,5 +1,9 @@
-# Build output
-dist/
+# Build output — dist/host.js and dist/client.js are COMMITTED so GitHub-direct
+# installs work without a build step (catalog entry requirement); node_modules
+# symlinks below remain machine-local.
+dist/*
+!dist/host.js
+!dist/client.js
 
 # Local dependency symlinks (created by scripts/build.mjs; machine-specific)
 node_modules/
