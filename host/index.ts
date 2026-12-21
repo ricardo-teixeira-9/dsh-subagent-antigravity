@@ -18,6 +18,7 @@ import { RemoteError, Remote, TypertRemoteService } from '@deepseek-ai/dsh-typer
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import type { SessionStore } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import type { SessionDataService } from '@deepseek-ai/dsh-session-data'
 import type { SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
 import { AntigravityProvider, type ProviderConfig, type ProviderDeps } from './provider.ts'
 import { AcpAntigravityProvider, type AcpProviderConfig, type AcpProviderDeps } from './acp-provider.ts'
@@ -72,6 +73,11 @@ declare module '@deepseek-ai/cordis' {
     /** The durable session persistence service (dsh-session-persistence), used to persist mirror sessions.
      *  Optional: consumed via ctx.get() with graceful degradation. */
     sessionPersistence: SessionPersistence
+    /** The durable session data service (dsh-session-data), used to construct
+     *  mirror sessions through the DSH 0.3 data layer (create + prepare +
+     *  enter/announce); the mounted persistence backend stores the events.
+     *  Optional at runtime: accessed via ctx.get() with graceful degradation. */
+    sessionData: SessionDataService
     /** The Antigravity use-case catalog service. */
     antigravityUseCases: AntigravityUseCasesService
   }
@@ -341,10 +347,13 @@ export class AntigravityUseCasesService extends TypertRemoteService {
             quotaGate: this.quotaGate,
             approval: () => ctx.get('approval') as NonNullable<AcpProviderDeps['approval']> extends () => infer T ? T : never,
             // I6: Pass live getters so a late-loading or restarting
-            // sessions/sessionPersistence service is picked up on the next
-            // delegation instead of being snapshotted once at startup.
+            // sessions/sessionData service is picked up on the next delegation
+            // instead of being snapshotted once at startup. The effect seam
+            // lets the mirror register its enter/announce publication as a
+            // fiber-owned effect (DSH 0.3 session construction).
             sessions: () => ctx.get('sessions') as SessionStore | undefined,
-            sessionPersistence: () => ctx.get('sessionPersistence') as SessionPersistence | undefined,
+            sessionData: () => ctx.get('sessionData') as SessionDataService | undefined,
+            effect: (execute, label) => { void ctx.effect(execute, label) },
             logger: ctx.logger('subagent-antigravity-acp'),
             spawnAcpProcess: (opts) => {
               const child = spawn(opts.executable, opts.args, {

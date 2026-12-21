@@ -67,23 +67,40 @@ const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
  *
  * The session persistence layer writes one zstd frame per `append()` call
  * (each frame is self-contained), then concatenates them into a single
- * `.jsonl.zstd` artifact. Node's one-shot `zstdDecompress` only decodes the
- * FIRST frame, silently hiding every subsequent event. This scanner finds
- * each frame's magic bytes, decompresses `[magic_k, end-of-buffer)` for each
- * candidate, and concatenates the plaintext lines.
+ * `.jsonl.zstd` artifact. This scanner recovers each frame's plaintext and
+ * concatenates it.
  *
  * Strategy: collect every offset where the 4-byte zstd magic appears, then
- * decompress `raw.subarray(offsets[k])` — i.e. from frame k's magic to the
- * end of the buffer. Node's `zstdDecompressSync` stops at the end of the
- * first valid frame and IGNORES trailing bytes, so the output is exactly
- * frame k's plaintext. This is robust against false-positive magic bytes
- * inside compressed payload: slicing `[magic_k, magic_{k+1})` would
- * truncate frame k when the next magic is not a real frame boundary (it
- * occurs inside frame k's compressed data), and a truncated frame either
- * yields partial plaintext or throws (silently dropping the frame).
- * Decompressing to end-of-buffer never truncates a real frame.
+ * for each candidate start, walk the LATER magic offsets as candidate frame
+ * ends and keep the first slice that decodes. The first success is the
+ * frame's true end: in a pure frame-concatenation artifact a real frame ends
+ * exactly at the next real frame's magic, and garbage between frames only
+ * contributes extra (failed) candidates. False-positive magics inside a
+ * compressed payload also only contribute failed attempts — slicing
+ * `[magic_k, magic_{k+1})` alone would truncate the frame at such a magic,
+ * while decompressing `[magic_k, end-of-buffer)` alone fails under Node 24's
+ * strict decoder (see below). The walk is capped to keep pathological or
+ * corrupt input bounded.
+ *
+ * Node-version note (measured on v22.23.3 and v24.24.0): Node 22's
+ * `zstdDecompressSync` ignored trailing bytes past the first frame and
+ * returned partial output — without throwing — for truncated frames. Node 24
+ * (the line DSH 0.3 requires) is shape-dependent: trailing bytes after a
+ * complete frame are decoded as part of the stream when they start with a
+ * full magic (a pure frame concatenation decodes entirely), silently ignored
+ * when they are non-magic junk, and rejected with `Z_BUF_ERROR` /
+ * `ZSTD_error_corruption_detected` when they start with a full magic but are
+ * incomplete or corrupt; a truncated frame always throws. The old
+ * "decompress to end-of-buffer" scanner therefore DUPLICATED frames on pure
+ * concatenations (offset k decoded frames k..N — a suffix of the stream —
+ * and every offset pushed its own suffix) and lost every frame but the last
+ * on magic-garbage containers. The candidate walk below is correct under
+ * Node 24's decoder shapes; Node 22 is out of support per `engines.node`
+ * (its lenient partial-output-on-truncation could break the walk on an
+ * internal false positive). The plugin declares
+ * `engines.node ^24.22.3 || >=26.13.1`, matching DSH.
  */
-function decodeZstdContainer(raw: Buffer): string {
+function decodeZstdContainer(raw: Buffer, logger?: Logger): string {
   const offsets: number[] = []
   for (let i = 0; i + 4 <= raw.length; i++) {
     if (raw[i] === 0x28 && raw[i + 1] === 0xb5 && raw[i + 2] === 0x2f && raw[i + 3] === 0xfd) {
@@ -98,17 +115,35 @@ function decodeZstdContainer(raw: Buffer): string {
       return raw.toString('utf8')
     }
   }
+  // Cap the candidate-end walk per frame: a real frame's end is the very
+  // next candidate (plus at most a few false-positive magics inside its
+  // compressed payload); the cap only bounds corrupt/adversarial input.
+  const MAX_END_WALK = 64
   const chunks: string[] = []
   for (let k = 0; k < offsets.length; k++) {
     const start = offsets[k]
-    try {
-      // Decompress from this frame's magic to end-of-buffer. zstdDecompressSync
-      // stops at the first frame boundary and ignores trailing bytes, so the
-      // result is exactly frame k's plaintext — even when a later offset is a
-      // false positive inside frame k's compressed payload.
-      chunks.push(zstdDecompressSync(raw.subarray(start)).toString('utf8'))
-    } catch {
-      // Corrupt or false-positive frame: skip it, keep going.
+    let decoded = false
+    for (let e = k + 1; e <= Math.min(k + MAX_END_WALK, offsets.length); e++) {
+      const end = e < offsets.length ? offsets[e] : raw.length
+      if (end <= start) continue
+      try {
+        chunks.push(zstdDecompressSync(raw.subarray(start, end)).toString('utf8'))
+        decoded = true
+        break
+      } catch {
+        // Not the frame's true end (partial frame, garbage, or corrupt data):
+        // try the next candidate end.
+      }
+    }
+    if (!decoded) {
+      // A magic-started region no candidate end decoded: negligible (>=64
+      // internal false-positive magics inside one frame) or corrupt data —
+      // make the otherwise-silent loss diagnosable. An internal false
+      // positive lands here too (it is not a frame); that is rare in
+      // self-written artifacts and diagnostic-only.
+      logger?.warn(
+        `subagent-antigravity-acp: undecodable zstd region at offset ${String(start)} — no decodable frame (false-positive magic or corrupt data); skipped`,
+      )
     }
   }
   return chunks.join('')
@@ -125,13 +160,13 @@ function decodeZstdContainer(raw: Buffer): string {
  * persistence layer reports `kind: 'jsonl'` for both compressed and
  * plaintext artifacts, so the extension alone is not a reliable signal.
  */
-async function readSessionLogText(path: string): Promise<string> {
+async function readSessionLogText(path: string, logger?: Logger): Promise<string> {
   const raw = await readFile(path)
   if (raw.length >= 4 && raw.subarray(0, 4).equals(ZSTD_MAGIC)) {
     // Multi-frame container: the persistence layer writes one zstd frame per
-    // append() call. Node's one-shot zstdDecompress only decodes the first
-    // frame, hiding all subsequent events. Use the frame scanner instead.
-    return decodeZstdContainer(raw)
+    // append() call. Use the frame walk instead of a one-shot decompress,
+    // which cannot recover the frames under Node 24's decoder shapes.
+    return decodeZstdContainer(raw, logger)
   }
   if (path.endsWith('.zstd')) {
     // Extension says zstd but magic bytes do not match: treat as plaintext
@@ -174,7 +209,7 @@ async function readColdEvents(
 ): Promise<readonly SessionEvent[] | undefined> {
   if (location !== undefined && location.kind === 'jsonl' && location.path !== undefined) {
     try {
-      const text = await readSessionLogText(location.path)
+      const text = await readSessionLogText(location.path, logger)
       return parseEventLines(text)
     } catch (error) {
       logger?.warn(
