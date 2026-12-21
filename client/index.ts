@@ -640,19 +640,24 @@ export function apply(ctx: ClientContext): void {
     locale: NS,
   }, QuotaConfigEntry)), 'antigravity-use-cases: row config')
 
-  // Delegation footer button: registers in the subagent catalog dropdown's
-  // footer slot. The footer slot is {kind:'list', scope:'session'} so the
-  // renderer passes sessionId as a prop. Clicking opens a floating window
-  // listing this session's ACP delegations with expandable step cards.
-  ctx.effect(() => ctx.slots.inject('conversation.session.header.actions.subagent.footer', () => ctx.slots.register({
-    name: 'conversation.session.header.actions.subagent.footer',
+  // Side-card section (DSH 0.3 session panel): surface the delegations entry in
+  // the right-hand side card as an expandable section, alongside the built-in
+  // Environment / Context / Subagents / Background-jobs sections. The body
+  // reuses the delegation button + floating window (proven wiring).
+  ctx.effect(() => ctx.slots.inject('conversation.session.panel.section', () => ctx.slots.register({
+    name: 'conversation.session.panel.section',
     id: 'antigravity-delegations',
-    order: 100,
-    locale: NS,
+    order: 60,
+    label: () => t('delegations'),
+    children: {},
     inject: () => ({
       mirrorsForSession: (parentSessionId: string) => call<MirrorRun[]>('mirrorsForSession', parentSessionId),
+      // The session-panel section renderer does not pass a locale bind as a
+      // prop (unlike the list slots), so supply it via inject; without it the
+      // component's `t` falls back to identity and prints raw locale keys.
+      t: (key: string) => t(key),
     }),
-  }, DelegationFooterButton)), 'antigravity-use-cases: delegation footer button')
+  }, DelegationSection)), 'antigravity-use-cases: side-card delegations section')
 }
 
 interface RemoteHandle { [method: string]: (...args: unknown[]) => Promise<unknown> }
@@ -1227,91 +1232,83 @@ function mirrorStatusStyle(status: string): CSSProperties {
 }
 
 // ---------------------------------------------------------------------------
-// Delegation footer button + floating window (Route B)
+// Side-card delegations section body
 // ---------------------------------------------------------------------------
 
-/** The footer button rendered in the subagent catalog dropdown. */
-function DelegationFooterButton(props: Record<string, unknown>) {
+/** Relative "59m ago"-style timestamp, matching the Subagents tab. */
+function relTime(ts: number): string {
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000))
+  if (s < 60) return `${s}s ago`
+  const m = Math.round(s / 60)
+  if (m < 60) return `${m}m ago`
+  const h = Math.round(m / 60)
+  if (h < 24) return `${h}h ago`
+  return `${Math.round(h / 24)}d ago`
+}
+
+/** Status icon: a green check circle when done, a spinning progress ring otherwise. */
+function DelegationStatusIcon(props: { done: boolean }) {
+  const { createElement: h } = React
+  if (props.done) {
+    return h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', style: { flexShrink: 0 } },
+      h('circle', { cx: 8, cy: 8, r: 6.5, fill: 'none', stroke: '#3fb950', strokeWidth: 1.5 }),
+      h('path', { d: 'M5.2 8.2 L7.2 10.2 L10.8 6.2', fill: 'none', stroke: '#3fb950', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+    )
+  }
+  return h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', style: { flexShrink: 0 } },
+    h('circle', { cx: 8, cy: 8, r: 6.5, fill: 'none', stroke: 'var(--dsw-alias-border-l3, #3a3a3a)', strokeWidth: 1.5 }),
+    h('path', { d: 'M8 1.5 A6.5 6.5 0 0 1 14.5 8', fill: 'none', stroke: 'var(--dsw-alias-label-secondary, #8a8a8a)', strokeWidth: 1.6, strokeLinecap: 'round' },
+      h('animateTransform', { attributeName: 'transform', type: 'rotate', from: '0 8 8', to: '360 8 8', dur: '1s', repeatCount: 'indefinite' })),
+  )
+}
+
+/** Chevron that rotates when the row is expanded. */
+function DelegationChevron(props: { open: boolean }) {
+  const { createElement: h } = React
+  return h('span', {
+    style: {
+      flexShrink: 0, fontSize: 12, lineHeight: 1,
+      color: 'var(--dsw-alias-label-secondary)',
+      transform: props.open ? 'rotate(90deg)' : 'none',
+      transition: 'transform 120ms ease',
+    },
+  }, '›')
+}
+
+/**
+ * The side-card section body: lists this session's ACP delegations as
+ * clickable rows (mirroring the Subagents tab's layout). Each row is a button
+ * that opens — expands inline — that delegation's mirror transcript with its
+ * step cards, plus a Refresh control.
+ */
+function DelegationSection(props: Record<string, unknown>) {
   const { createElement: h } = React
   const t = (props.t as (key: string) => string) ?? ((key: string) => key)
   const api = props as unknown as {
     mirrorsForSession(parentSessionId: string): Promise<{ ok: true; value: MirrorRun[] } | { ok: false; error: string }>
   }
-  const [open, setOpen] = React.useState(false)
+  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
   const [state, setState] = React.useState<{ status: 'loading' | 'ready' | 'error'; runs: MirrorRun[]; error?: string }>({ status: 'loading', runs: [] })
   const [expandedId, setExpandedId] = React.useState<string | null>(null)
-  // Keyed by `${run.sessionId}:${step.index}` so two runs with the same step
-  // index don't share expansion state.
   const [expandedSteps, setExpandedSteps] = React.useState<Set<string>>(new Set())
 
-  // The footer slot is {kind:'list', scope:'session'} so the renderer passes
-  // sessionId as a prop. We use it to scope the delegation list.
-  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
-
-  // Stabilize the API reference: `props` is a new object on every parent
-  // re-render (streaming updates change the session header props), so a raw
-  // `[api]` dependency would re-fetch on every render while the modal is
-  // open. Memoize once per mount — the injected methods are stable.
-  const stableApi = React.useMemo(() => ({
-    mirrorsForSession: (id: string) => api.mirrorsForSession(id),
-  }), [])
-
-  // Track the latest sessionId in a ref so the async refresh callback can
-  // detect staleness: a slow response from a previous session must not
-  // overwrite the newly active session's runs. A plain `const` captured in
-  // the closure would always equal the current `sessionId` (same render),
-  // making the guard a no-op.
-  const latestSessionRef = React.useRef(sessionId)
-  latestSessionRef.current = sessionId
-
-  // Guard against a stale response overwriting fresh state when the session
-  // changes mid-flight: capture the sessionId at call time and ignore the
-  // result if it no longer matches the ref's current value.
   const refresh = React.useCallback(async () => {
     if (!sessionId) { setState({ status: 'ready', runs: [] }); return }
-    const requestedSession = sessionId
-    const result = await stableApi.mirrorsForSession(requestedSession)
-    if (requestedSession !== latestSessionRef.current) return // stale: session changed mid-flight
+    const result = await api.mirrorsForSession(sessionId)
     if (!result.ok) { setState({ status: 'error', runs: [], error: result.error }); return }
     setState({ status: 'ready', runs: result.value })
-  }, [stableApi, sessionId])
+  }, [api, sessionId])
 
-  // Fetch only when the window opens; the explicit Refresh button drives
-  // subsequent reloads (no duplicate RPC on open, no re-fetch on re-render).
-  React.useEffect(() => { if (open) void refresh() }, [open, refresh])
+  React.useEffect(() => { void refresh() }, [refresh])
 
-  // Escape closes the window (keyboard accessibility for the modal).
+  // Auto-refresh so the list stays current like the Subagents tab (which is
+  // push-reactive). The plugin's mirror data is an RPC with no host->client
+  // event, so poll lightly instead of shipping a manual Refresh button.
   React.useEffect(() => {
-    if (!open) return
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setOpen(false) }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [open])
+    const id = window.setInterval(() => void refresh(), 5000)
+    return () => window.clearInterval(id)
+  }, [refresh])
 
-  // Stop pointer events from bubbling to the document so the parent
-  // CatalogDropdown's click-outside handler does not close the dropdown
-  // (which would unmount this component and close the modal).
-  // Attach in bubble phase on the modal wrapper (which contains BOTH the
-  // backdrop and the window), so pointer events anywhere inside the modal
-  // — including clicks on the window itself — are stopped before reaching
-  // the document. Capture-phase on document would block all pointer events
-  // page-wide; bubble-phase on the wrapper only affects modal interactions.
-  React.useEffect(() => {
-    if (!open) return
-    const stopBubble = (event: Event) => { event.stopPropagation() }
-    const wrapper = document.getElementById('antigravity-delegations-wrapper')
-    if (wrapper) wrapper.addEventListener('pointerdown', stopBubble)
-    return () => wrapper?.removeEventListener('pointerdown', stopBubble)
-  }, [open])
-
-  const statusLabel = (status: string): string => {
-    switch (status) {
-      case 'completed': return t('mirrorStatusCompleted')
-      case 'aborted': return t('mirrorStatusAborted')
-      case 'error': return t('mirrorStatusError')
-      default: return t('mirrorStatusRunning')
-    }
-  }
   const stepLabel = (kind: MirrorStep['kind']): string => {
     switch (kind) {
       case 'prompt': return t('mirrorStepPrompt')
@@ -1322,112 +1319,59 @@ function DelegationFooterButton(props: Record<string, unknown>) {
     }
   }
 
-  const footerEntryStyle: CSSProperties = {
-    display: 'flex', alignItems: 'center', gap: 8, width: '100%',
-    padding: '8px 12px', border: 'none', background: 'transparent',
-    color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer',
-    fontSize: 13, textAlign: 'left',
-  }
+  if (state.status === 'loading') return h('p', { style: mutedStyle }, t('mirrorsLoading'))
+  if (state.status === 'error') return h('p', { style: errorStyle }, state.error ?? t('loadError'))
+  if (state.runs.length === 0) return h('p', { style: mutedStyle }, t('delegationsEmpty'))
 
-  const windowStyle: CSSProperties = {
-    position: 'fixed', top: '50%', left: '50%', transform: 'translate(-50%, -50%)',
-    zIndex: 10000, width: 520, maxHeight: '70vh', overflowY: 'auto',
-    background: 'var(--dsw-alias-bg-base)', border: '0.5px solid var(--dsw-alias-border-l3)',
-    borderRadius: 12, boxShadow: '0 8px 32px rgba(0,0,0,0.25)',
-    display: 'flex', flexDirection: 'column', padding: 16, gap: 12,
-  }
-  const overlayStyle: CSSProperties = {
-    position: 'fixed', inset: 0, zIndex: 9999, background: 'rgba(0,0,0,0.3)',
-  }
-
-  return h(React.Fragment, null,
-    h('button', {
-      type: 'button',
-      style: footerEntryStyle,
-      onClick: () => { setOpen(true) },
-    }, t('delegations')),
-    // Portal the modal into document.body (React keeps the event bubbling
-    // through this component's tree, so onClose/refresh handlers still work,
-    // but the DOM never passes through the footer slot's clipped subtree).
-    // The wrapper div contains BOTH the backdrop and the window, so the
-    // pointerdown bubble handler on the wrapper stops propagation for all
-    // modal interactions (including clicks inside the window itself).
-    open ? createPortal(h('div', {
-      id: 'antigravity-delegations-wrapper',
-      style: { position: 'fixed', inset: 0, zIndex: 9999 },
-    },
-      h('div', { id: 'antigravity-delegations-overlay', style: overlayStyle }),
-      h('div', { style: windowStyle },
-        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
-          h('strong', { style: { fontSize: 15 } }, t('delegations')),
-          h('button', {
-            type: 'button',
-            style: { ...buttonStyle, padding: '3px 8px', fontSize: 12 },
-            onClick: () => setOpen(false),
-          }, t('delegationsClose')),
-        ),
-        state.status === 'loading' ? h('p', { style: mutedStyle }, t('mirrorsLoading'))
-          : state.status === 'error' ? h('p', { style: errorStyle }, state.error ?? t('loadError'))
-            : state.runs.length === 0 ? h('p', { style: mutedStyle }, t('delegationsEmpty'))
-              : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-                state.runs.map(run => h('div', { key: run.sessionId, style: mirrorCardStyle },
-                  h('button', {
-                    type: 'button',
-                    style: mirrorHeaderStyle,
-                    onClick: () => setExpandedId(expandedId === run.sessionId ? null : run.sessionId),
-                  },
-                    h('div', { style: mirrorHeaderMainStyle },
-                      h('strong', { style: mirrorTitleStyle }, run.label ?? run.sessionId.slice(0, 8)),
-                      h('div', { style: metaStyle },
-                        `${new Date(run.createdAt).toLocaleString()}`,
-                        run.model !== undefined ? ` · ${run.model}` : '',
-                      ),
-                    ),
-                    // Status badge lives in the header row, right-aligned.
-                    h('span', { style: mirrorStatusStyle(run.status) }, statusLabel(run.status)),
-                  ),
-                  expandedId === run.sessionId
-                    ? h('div', { style: mirrorStepsStyle },
-                        run.steps.length === 0 ? h('p', { style: mutedStyle }, '—')
-                          : run.steps.map(step => {
-                            const isLong = (step.text?.length ?? 0) > 300
-                            // Key expansion state by run+index so two runs with
-                            // the same step index don't share expansion state.
-                            const stepKey = `${run.sessionId}:${step.index}`
-                            const isExpanded = expandedSteps.has(stepKey)
-                            const displayText = isLong && !isExpanded
-                              ? step.text!.slice(0, 300) + '…'
-                              : step.text
-                            return h('div', { key: step.index, style: mirrorStepStyle },
-                              h('span', { style: mirrorStepKindStyle }, stepLabel(step.kind)),
-                              step.name !== undefined ? h('span', { style: mirrorStepNameStyle }, step.name) : null,
-                              displayText !== undefined ? h('span', {
-                                style: step.isError === true ? mirrorStepErrorTextStyle : mirrorStepTextStyle,
-                              }, displayText) : null,
-                              isLong ? h('button', {
-                                type: 'button',
-                                style: { ...buttonStyle, padding: '2px 6px', fontSize: 11, marginLeft: 6, flexShrink: 0 },
-                                onClick: () => {
-                                  const next = new Set(expandedSteps)
-                                  if (isExpanded) next.delete(stepKey)
-                                  else next.add(stepKey)
-                                  setExpandedSteps(next)
-                                },
-                              }, isExpanded ? 'collapse' : 'expand') : null,
-                            )
-                          }),
-                      )
-                    : null,
-                )),
-              ),
-        h('div', { style: { display: 'flex', justifyContent: 'flex-end', paddingTop: 4 } },
-          h('button', {
-            type: 'button',
-            style: { ...buttonStyle, padding: '4px 10px', fontSize: 12 },
-            onClick: () => void refresh(),
-          }, t('delegationsRefresh')),
-        ),
+  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+    state.runs.map(run => h('div', { key: run.sessionId },
+      h('button', {
+        type: 'button',
+        style: {
+          display: 'flex', alignItems: 'center', gap: 8, width: '100%',
+          padding: '6px 8px', border: 'none', background: 'transparent',
+          cursor: 'pointer', textAlign: 'left',
+        },
+        onClick: () => setExpandedId(expandedId === run.sessionId ? null : run.sessionId),
+      },
+        h(DelegationStatusIcon, { done: run.status === 'completed' }),
+        h('span', {
+          style: {
+            flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            fontSize: 12, fontWeight: 400, color: 'var(--dsw-alias-label-primary, inherit)',
+          },
+        }, run.label ?? run.sessionId.slice(0, 8)),
+        h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', flexShrink: 0 } }, relTime(run.createdAt)),
+        h(DelegationChevron, { open: expandedId === run.sessionId }),
       ),
-    ), document.body) : null,
+      expandedId === run.sessionId
+        ? h('div', { style: mirrorStepsStyle },
+            run.steps.length === 0 ? h('p', { style: mutedStyle }, '—')
+              : run.steps.map(step => {
+                  const isLong = (step.text?.length ?? 0) > 300
+                  const stepKey = `${run.sessionId}:${step.index}`
+                  const isExpanded = expandedSteps.has(stepKey)
+                  const displayText = isLong && !isExpanded ? step.text!.slice(0, 300) + '…' : step.text
+                  return h('div', { key: step.index, style: mirrorStepStyle },
+                    h('span', { style: mirrorStepKindStyle }, stepLabel(step.kind)),
+                    step.name !== undefined ? h('span', { style: mirrorStepNameStyle }, step.name) : null,
+                    displayText !== undefined ? h('span', {
+                      style: step.isError === true ? mirrorStepErrorTextStyle : mirrorStepTextStyle,
+                    }, displayText) : null,
+                    isLong ? h('button', {
+                      type: 'button',
+                      style: { ...buttonStyle, padding: '2px 6px', fontSize: 11, marginLeft: 6, flexShrink: 0 },
+                      onClick: () => {
+                        const next = new Set(expandedSteps)
+                        if (isExpanded) next.delete(stepKey)
+                        else next.add(stepKey)
+                        setExpandedSteps(next)
+                      },
+                    }, isExpanded ? 'collapse' : 'expand') : null,
+                  )
+                }),
+          )
+        : null,
+    )),
   )
 }

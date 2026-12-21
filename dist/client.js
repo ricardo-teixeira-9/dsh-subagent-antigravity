@@ -186,7 +186,6 @@ var ResultValue = class {
 
 // client/index.ts
 var import_react = __toESM(require("react"), 1);
-var import_react_dom = require("react-dom");
 var import_zod = require("zod");
 var NS = "antigravity.useCases";
 var PANEL_ID = "antigravity-use-cases";
@@ -651,15 +650,20 @@ function apply(ctx) {
     key: ROW_CONFIG_KEY,
     locale: NS
   }, QuotaConfigEntry)), "antigravity-use-cases: row config");
-  ctx.effect(() => ctx.slots.inject("conversation.session.header.actions.subagent.footer", () => ctx.slots.register({
-    name: "conversation.session.header.actions.subagent.footer",
+  ctx.effect(() => ctx.slots.inject("conversation.session.panel.section", () => ctx.slots.register({
+    name: "conversation.session.panel.section",
     id: "antigravity-delegations",
-    order: 100,
-    locale: NS,
+    order: 60,
+    label: () => t("delegations"),
+    children: {},
     inject: () => ({
-      mirrorsForSession: (parentSessionId) => call("mirrorsForSession", parentSessionId)
+      mirrorsForSession: (parentSessionId) => call("mirrorsForSession", parentSessionId),
+      // The session-panel section renderer does not pass a locale bind as a
+      // prop (unlike the list slots), so supply it via inject; without it the
+      // component's `t` falls back to identity and prints raw locale keys.
+      t: (key) => t(key)
     })
-  }, DelegationFooterButton)), "antigravity-use-cases: delegation footer button");
+  }, DelegationSection)), "antigravity-use-cases: side-card delegations section");
 }
 function PanelIcon() {
   return import_react.default.createElement(
@@ -1294,89 +1298,82 @@ var inlineLabelStyle = { display: "flex", alignItems: "center", gap: 6, fontSize
 var inlineInputStyle = { width: 64, padding: "4px 6px", fontSize: 13, borderRadius: 6, border: "0.5px solid var(--dsw-alias-border-l3)", background: "var(--dsw-alias-bg-base)", color: "var(--dsw-alias-label-primary)" };
 var acpBadgeStyle = { display: "inline-flex", alignItems: "center", gap: 6, padding: "4px 10px", borderRadius: 6, background: "var(--dsw-alias-bg-tertiary, rgba(59,130,246,0.1))", color: "var(--dsw-alias-label-secondary)", fontSize: 12, border: "0.5px solid var(--dsw-alias-border-l2, rgba(59,130,246,0.3))" };
 var headlessBadgeStyle = { display: "inline-flex", alignItems: "center", gap: 6, padding: "4px 10px", borderRadius: 6, background: "var(--dsw-alias-bg-tertiary, rgba(34,197,94,0.1))", color: "var(--dsw-alias-label-secondary)", fontSize: 12, border: "0.5px solid var(--dsw-alias-border-l2, rgba(34,197,94,0.3))" };
-var mirrorCardStyle = { border: "0.5px solid var(--dsw-alias-border-l3)", borderRadius: 8, overflow: "hidden" };
-var mirrorHeaderStyle = { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, width: "100%", padding: "10px 12px", border: "none", background: "var(--dsw-alias-bg-base)", color: "var(--dsw-alias-label-primary)", cursor: "pointer", textAlign: "left" };
-var mirrorHeaderMainStyle = { display: "flex", flexDirection: "column", gap: 2, minWidth: 0 };
-var mirrorTitleStyle = { fontSize: 14, fontWeight: 600 };
 var mirrorStepsStyle = { display: "flex", flexDirection: "column", gap: 6, padding: "8px 12px 12px", borderTop: "0.5px solid var(--dsw-alias-border-l3)", background: "var(--dsw-alias-bg-secondary, rgba(0,0,0,0.02))" };
 var mirrorStepStyle = { display: "flex", alignItems: "baseline", gap: 8, fontSize: 13 };
 var mirrorStepKindStyle = { flexShrink: 0, fontSize: 11, fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.4, color: "var(--dsw-alias-label-tertiary)", minWidth: 52 };
 var mirrorStepNameStyle = { flexShrink: 0, fontSize: 12, fontWeight: 600, color: "var(--dsw-alias-label-primary)" };
 var mirrorStepTextStyle = { minWidth: 0, whiteSpace: "pre-wrap", wordBreak: "break-word", color: "var(--dsw-alias-label-secondary)" };
 var mirrorStepErrorTextStyle = { ...mirrorStepTextStyle, color: "var(--dsw-alias-state-error-primary)" };
-function mirrorStatusStyle(status) {
-  const base = { flexShrink: 0, fontSize: 12, fontWeight: 600 };
-  switch (status) {
-    case "completed":
-      return { ...base, color: "var(--dsw-alias-state-success-primary, #16a34a)" };
-    case "aborted":
-      return { ...base, color: "var(--dsw-alias-state-warning-primary, #b45309)" };
-    case "error":
-      return { ...base, color: "var(--dsw-alias-state-error-primary)" };
-    default:
-      return { ...base, color: "var(--dsw-alias-label-tertiary)" };
-  }
+function relTime(ts) {
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1e3));
+  if (s < 60) return `${s}s ago`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.round(h / 24)}d ago`;
 }
-function DelegationFooterButton(props) {
+function DelegationStatusIcon(props) {
+  const { createElement: h } = import_react.default;
+  if (props.done) {
+    return h(
+      "svg",
+      { width: 14, height: 14, viewBox: "0 0 16 16", style: { flexShrink: 0 } },
+      h("circle", { cx: 8, cy: 8, r: 6.5, fill: "none", stroke: "#3fb950", strokeWidth: 1.5 }),
+      h("path", { d: "M5.2 8.2 L7.2 10.2 L10.8 6.2", fill: "none", stroke: "#3fb950", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round" })
+    );
+  }
+  return h(
+    "svg",
+    { width: 14, height: 14, viewBox: "0 0 16 16", style: { flexShrink: 0 } },
+    h("circle", { cx: 8, cy: 8, r: 6.5, fill: "none", stroke: "var(--dsw-alias-border-l3, #3a3a3a)", strokeWidth: 1.5 }),
+    h(
+      "path",
+      { d: "M8 1.5 A6.5 6.5 0 0 1 14.5 8", fill: "none", stroke: "var(--dsw-alias-label-secondary, #8a8a8a)", strokeWidth: 1.6, strokeLinecap: "round" },
+      h("animateTransform", { attributeName: "transform", type: "rotate", from: "0 8 8", to: "360 8 8", dur: "1s", repeatCount: "indefinite" })
+    )
+  );
+}
+function DelegationChevron(props) {
+  const { createElement: h } = import_react.default;
+  return h("span", {
+    style: {
+      flexShrink: 0,
+      fontSize: 12,
+      lineHeight: 1,
+      color: "var(--dsw-alias-label-secondary)",
+      transform: props.open ? "rotate(90deg)" : "none",
+      transition: "transform 120ms ease"
+    }
+  }, "\u203A");
+}
+function DelegationSection(props) {
   const { createElement: h } = import_react.default;
   const t = props.t ?? ((key) => key);
   const api = props;
-  const [open, setOpen] = import_react.default.useState(false);
+  const sessionId = typeof props.sessionId === "string" ? props.sessionId : "";
   const [state, setState] = import_react.default.useState({ status: "loading", runs: [] });
   const [expandedId, setExpandedId] = import_react.default.useState(null);
   const [expandedSteps, setExpandedSteps] = import_react.default.useState(/* @__PURE__ */ new Set());
-  const sessionId = typeof props.sessionId === "string" ? props.sessionId : "";
-  const stableApi = import_react.default.useMemo(() => ({
-    mirrorsForSession: (id) => api.mirrorsForSession(id)
-  }), []);
-  const latestSessionRef = import_react.default.useRef(sessionId);
-  latestSessionRef.current = sessionId;
   const refresh = import_react.default.useCallback(async () => {
     if (!sessionId) {
       setState({ status: "ready", runs: [] });
       return;
     }
-    const requestedSession = sessionId;
-    const result = await stableApi.mirrorsForSession(requestedSession);
-    if (requestedSession !== latestSessionRef.current) return;
+    const result = await api.mirrorsForSession(sessionId);
     if (!result.ok) {
       setState({ status: "error", runs: [], error: result.error });
       return;
     }
     setState({ status: "ready", runs: result.value });
-  }, [stableApi, sessionId]);
+  }, [api, sessionId]);
   import_react.default.useEffect(() => {
-    if (open) void refresh();
-  }, [open, refresh]);
+    void refresh();
+  }, [refresh]);
   import_react.default.useEffect(() => {
-    if (!open) return;
-    const onKey = (event) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [open]);
-  import_react.default.useEffect(() => {
-    if (!open) return;
-    const stopBubble = (event) => {
-      event.stopPropagation();
-    };
-    const wrapper = document.getElementById("antigravity-delegations-wrapper");
-    if (wrapper) wrapper.addEventListener("pointerdown", stopBubble);
-    return () => wrapper?.removeEventListener("pointerdown", stopBubble);
-  }, [open]);
-  const statusLabel = (status) => {
-    switch (status) {
-      case "completed":
-        return t("mirrorStatusCompleted");
-      case "aborted":
-        return t("mirrorStatusAborted");
-      case "error":
-        return t("mirrorStatusError");
-      default:
-        return t("mirrorStatusRunning");
-    }
-  };
+    const id = window.setInterval(() => void refresh(), 5e3);
+    return () => window.clearInterval(id);
+  }, [refresh]);
   const stepLabel = (kind) => {
     switch (kind) {
       case "prompt":
@@ -1391,148 +1388,78 @@ function DelegationFooterButton(props) {
         return t("mirrorStepOutcome");
     }
   };
-  const footerEntryStyle = {
-    display: "flex",
-    alignItems: "center",
-    gap: 8,
-    width: "100%",
-    padding: "8px 12px",
-    border: "none",
-    background: "transparent",
-    color: "var(--dsw-alias-label-secondary)",
-    cursor: "pointer",
-    fontSize: 13,
-    textAlign: "left"
-  };
-  const windowStyle = {
-    position: "fixed",
-    top: "50%",
-    left: "50%",
-    transform: "translate(-50%, -50%)",
-    zIndex: 1e4,
-    width: 520,
-    maxHeight: "70vh",
-    overflowY: "auto",
-    background: "var(--dsw-alias-bg-base)",
-    border: "0.5px solid var(--dsw-alias-border-l3)",
-    borderRadius: 12,
-    boxShadow: "0 8px 32px rgba(0,0,0,0.25)",
-    display: "flex",
-    flexDirection: "column",
-    padding: 16,
-    gap: 12
-  };
-  const overlayStyle = {
-    position: "fixed",
-    inset: 0,
-    zIndex: 9999,
-    background: "rgba(0,0,0,0.3)"
-  };
+  if (state.status === "loading") return h("p", { style: mutedStyle }, t("mirrorsLoading"));
+  if (state.status === "error") return h("p", { style: errorStyle }, state.error ?? t("loadError"));
+  if (state.runs.length === 0) return h("p", { style: mutedStyle }, t("delegationsEmpty"));
   return h(
-    import_react.default.Fragment,
-    null,
-    h("button", {
-      type: "button",
-      style: footerEntryStyle,
-      onClick: () => {
-        setOpen(true);
-      }
-    }, t("delegations")),
-    // Portal the modal into document.body (React keeps the event bubbling
-    // through this component's tree, so onClose/refresh handlers still work,
-    // but the DOM never passes through the footer slot's clipped subtree).
-    // The wrapper div contains BOTH the backdrop and the window, so the
-    // pointerdown bubble handler on the wrapper stops propagation for all
-    // modal interactions (including clicks inside the window itself).
-    open ? (0, import_react_dom.createPortal)(h(
+    "div",
+    { style: { display: "flex", flexDirection: "column", gap: 4 } },
+    state.runs.map((run) => h(
       "div",
-      {
-        id: "antigravity-delegations-wrapper",
-        style: { position: "fixed", inset: 0, zIndex: 9999 }
-      },
-      h("div", { id: "antigravity-delegations-overlay", style: overlayStyle }),
+      { key: run.sessionId },
       h(
+        "button",
+        {
+          type: "button",
+          style: {
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            width: "100%",
+            padding: "6px 8px",
+            border: "none",
+            background: "transparent",
+            cursor: "pointer",
+            textAlign: "left"
+          },
+          onClick: () => setExpandedId(expandedId === run.sessionId ? null : run.sessionId)
+        },
+        h(DelegationStatusIcon, { done: run.status === "completed" }),
+        h("span", {
+          style: {
+            flex: 1,
+            minWidth: 0,
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+            fontSize: 12,
+            fontWeight: 400,
+            color: "var(--dsw-alias-label-primary, inherit)"
+          }
+        }, run.label ?? run.sessionId.slice(0, 8)),
+        h("span", { style: { fontSize: 11, color: "var(--dsw-alias-label-secondary)", flexShrink: 0 } }, relTime(run.createdAt)),
+        h(DelegationChevron, { open: expandedId === run.sessionId })
+      ),
+      expandedId === run.sessionId ? h(
         "div",
-        { style: windowStyle },
-        h(
-          "div",
-          { style: { display: "flex", justifyContent: "space-between", alignItems: "center" } },
-          h("strong", { style: { fontSize: 15 } }, t("delegations")),
-          h("button", {
-            type: "button",
-            style: { ...buttonStyle, padding: "3px 8px", fontSize: 12 },
-            onClick: () => setOpen(false)
-          }, t("delegationsClose"))
-        ),
-        state.status === "loading" ? h("p", { style: mutedStyle }, t("mirrorsLoading")) : state.status === "error" ? h("p", { style: errorStyle }, state.error ?? t("loadError")) : state.runs.length === 0 ? h("p", { style: mutedStyle }, t("delegationsEmpty")) : h(
-          "div",
-          { style: { display: "flex", flexDirection: "column", gap: 8 } },
-          state.runs.map((run) => h(
+        { style: mirrorStepsStyle },
+        run.steps.length === 0 ? h("p", { style: mutedStyle }, "\u2014") : run.steps.map((step) => {
+          const isLong = (step.text?.length ?? 0) > 300;
+          const stepKey = `${run.sessionId}:${step.index}`;
+          const isExpanded = expandedSteps.has(stepKey);
+          const displayText = isLong && !isExpanded ? step.text.slice(0, 300) + "\u2026" : step.text;
+          return h(
             "div",
-            { key: run.sessionId, style: mirrorCardStyle },
-            h(
-              "button",
-              {
-                type: "button",
-                style: mirrorHeaderStyle,
-                onClick: () => setExpandedId(expandedId === run.sessionId ? null : run.sessionId)
-              },
-              h(
-                "div",
-                { style: mirrorHeaderMainStyle },
-                h("strong", { style: mirrorTitleStyle }, run.label ?? run.sessionId.slice(0, 8)),
-                h(
-                  "div",
-                  { style: metaStyle },
-                  `${new Date(run.createdAt).toLocaleString()}`,
-                  run.model !== void 0 ? ` \xB7 ${run.model}` : ""
-                )
-              ),
-              // Status badge lives in the header row, right-aligned.
-              h("span", { style: mirrorStatusStyle(run.status) }, statusLabel(run.status))
-            ),
-            expandedId === run.sessionId ? h(
-              "div",
-              { style: mirrorStepsStyle },
-              run.steps.length === 0 ? h("p", { style: mutedStyle }, "\u2014") : run.steps.map((step) => {
-                const isLong = (step.text?.length ?? 0) > 300;
-                const stepKey = `${run.sessionId}:${step.index}`;
-                const isExpanded = expandedSteps.has(stepKey);
-                const displayText = isLong && !isExpanded ? step.text.slice(0, 300) + "\u2026" : step.text;
-                return h(
-                  "div",
-                  { key: step.index, style: mirrorStepStyle },
-                  h("span", { style: mirrorStepKindStyle }, stepLabel(step.kind)),
-                  step.name !== void 0 ? h("span", { style: mirrorStepNameStyle }, step.name) : null,
-                  displayText !== void 0 ? h("span", {
-                    style: step.isError === true ? mirrorStepErrorTextStyle : mirrorStepTextStyle
-                  }, displayText) : null,
-                  isLong ? h("button", {
-                    type: "button",
-                    style: { ...buttonStyle, padding: "2px 6px", fontSize: 11, marginLeft: 6, flexShrink: 0 },
-                    onClick: () => {
-                      const next = new Set(expandedSteps);
-                      if (isExpanded) next.delete(stepKey);
-                      else next.add(stepKey);
-                      setExpandedSteps(next);
-                    }
-                  }, isExpanded ? "collapse" : "expand") : null
-                );
-              })
-            ) : null
-          ))
-        ),
-        h(
-          "div",
-          { style: { display: "flex", justifyContent: "flex-end", paddingTop: 4 } },
-          h("button", {
-            type: "button",
-            style: { ...buttonStyle, padding: "4px 10px", fontSize: 12 },
-            onClick: () => void refresh()
-          }, t("delegationsRefresh"))
-        )
-      )
-    ), document.body) : null
+            { key: step.index, style: mirrorStepStyle },
+            h("span", { style: mirrorStepKindStyle }, stepLabel(step.kind)),
+            step.name !== void 0 ? h("span", { style: mirrorStepNameStyle }, step.name) : null,
+            displayText !== void 0 ? h("span", {
+              style: step.isError === true ? mirrorStepErrorTextStyle : mirrorStepTextStyle
+            }, displayText) : null,
+            isLong ? h("button", {
+              type: "button",
+              style: { ...buttonStyle, padding: "2px 6px", fontSize: 11, marginLeft: 6, flexShrink: 0 },
+              onClick: () => {
+                const next = new Set(expandedSteps);
+                if (isExpanded) next.delete(stepKey);
+                else next.add(stepKey);
+                setExpandedSteps(next);
+              }
+            }, isExpanded ? "collapse" : "expand") : null
+          );
+        })
+      ) : null
+    ))
   );
 }
 
