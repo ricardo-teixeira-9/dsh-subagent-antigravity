@@ -505,18 +505,19 @@ import {
 
 // host/mirror.ts
 import { createUserMessage, createAssistantMessage, createToolResultMessage } from "@deepseek-ai/dsh-llm";
-import { SessionLogOffset } from "@deepseek-ai/dsh-session";
 import { SUBAGENT_DESCRIPTOR_VERSION } from "@deepseek-ai/dsh-subagent";
 var MAX_MIRROR_CHARS = 16 * 1024 * 1024;
 var SessionMirror = class {
   turns = /* @__PURE__ */ new Map();
   sessions;
   logger;
-  persistence;
-  constructor(sessions, logger, persistence) {
+  sessionData;
+  effect;
+  constructor(sessions, logger, sessionData, effect) {
     this.sessions = sessions;
     this.logger = logger;
-    this.persistence = persistence;
+    this.sessionData = sessionData;
+    this.effect = effect;
   }
   /**
    * Create the mirror child session and open its first turn. Must be called
@@ -524,49 +525,76 @@ var SessionMirror = class {
    * already taken and a same-id session would collide); the caller schedules
    * this on a later macrotask for that reason.
    *
-   * When a `SessionPersistence` is available, the session's event log is also
-   * written to durable storage (a `.jsonl.zstd` artifact) so the mirror
-   * survives restarts. Persistence failures degrade to in-memory-only.
+   * The session is constructed through the DSH 0.3 data layer:
+   * `sessionData.create` builds the header and the writable data (the mounted
+   * persistence backend owns the write handle and stores the events),
+   * `sessions.prepare` builds the unentered Session, `data.flush()` stores the
+   * pre-publication prefix, and the enter/announce lifecycle runs as a
+   * fiber-owned effect whose disposer detaches the session and closes the data
+   * at fiber teardown.
    *
    * @param runId - the runtime run id; doubles as the mirror session id.
    * @param opts - parent linkage, working directory, display label, model.
    * @returns true when a mirror was created and is ready to receive updates.
    */
   async open(runId, opts) {
+    let data;
     let session;
     try {
-      session = this.sessions.create(runId, {
-        meta: {
-          cwd: opts.cwd,
-          parentSession: opts.parentSessionId,
-          // origin:'subagent' makes the subagents tab list the mirror as a
-          // child of the delegating session. The catalog rows for children
-          // with a non-continuable mode are read-only ('external'), which is
-          // the desired behavior: inspect via the plugin's delegation window.
-          origin: "subagent"
-        }
+      data = await this.sessionData.create(runId, {
+        cwd: opts.cwd,
+        parentSession: opts.parentSessionId,
+        // origin:'subagent' makes the subagents tab list the mirror as a
+        // child of the delegating session. The catalog rows for children
+        // with a non-continuable mode are read-only ('external'), which is
+        // the desired behavior: inspect via the plugin's delegation window.
+        origin: "subagent"
       });
+      session = this.sessions.prepare(data, { mode: "create" });
     } catch (err) {
+      if (data !== void 0) {
+        try {
+          await data.close();
+        } catch {
+        }
+      }
       this.logger.warn(
         `subagent-antigravity-acp: mirror session create failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
       );
       return false;
     }
-    let handle;
-    if (this.persistence !== void 0) {
+    try {
+      await data.flush();
+      this.effect(() => {
+        const detach = this.sessions.enter(session);
+        try {
+          this.sessions.announce(session);
+        } catch (err) {
+          detach();
+          throw err;
+        }
+        return () => {
+          detach();
+          data.close().catch((err) => {
+            this.logger.warn(
+              `subagent-antigravity-acp: mirror teardown close failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
+            );
+          });
+        };
+      }, `subagent-antigravity-acp: mirror ${runId}`);
+    } catch (err) {
       try {
-        handle = await this.persistence.create(session.header);
-      } catch (err) {
-        this.logger.warn(
-          `subagent-antigravity-acp: mirror persistence create failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
-        );
+        await data.close();
+      } catch {
       }
+      this.logger.warn(
+        `subagent-antigravity-acp: mirror publish failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return false;
     }
     const turn = {
       session,
-      ...handle === void 0 ? {} : { handle },
-      storedCount: 0,
-      persistChain: Promise.resolve(),
+      data,
       turn: 1,
       step: 1,
       openToolCalls: /* @__PURE__ */ new Map(),
@@ -597,30 +625,14 @@ var SessionMirror = class {
       );
       turn.opened = true;
     } catch (err) {
-      if (handle !== void 0) {
-        try {
-          await handle.close();
-        } catch {
-        }
+      try {
+        await data.close();
+      } catch {
       }
       this.logger.warn(
         `subagent-antigravity-acp: mirror open append failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
       );
       return false;
-    }
-    try {
-      await this.persistSuffix(turn);
-    } catch (err) {
-      if (handle !== void 0) {
-        try {
-          await handle.close();
-        } catch {
-        }
-        turn.handle = void 0;
-      }
-      this.logger.warn(
-        `subagent-antigravity-acp: mirror open persist failed for run ${runId}, degrading to in-memory: ${err instanceof Error ? err.message : String(err)}`
-      );
     }
     this.turns.set(runId, turn);
     return true;
@@ -630,16 +642,7 @@ var SessionMirror = class {
     const turn = this.turns.get(runId);
     if (turn === void 0 || turn.closed) return;
     try {
-      const before = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount)).length;
       this.foldUpdate(turn, update);
-      const after = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount)).length;
-      if (after > before) {
-        void this.persistSuffix(turn).catch((err) => {
-          this.logger.warn(
-            `subagent-antigravity-acp: mirror persist failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
-          );
-        });
-      }
     } catch (err) {
       this.logger.warn(
         `subagent-antigravity-acp: mirror update failed (${update.sessionUpdate}) for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
@@ -647,11 +650,15 @@ var SessionMirror = class {
     }
   }
   /**
-   * Finalize the assistant message and close the turn. Safe to call once;
-   * a second call is a no-op.
+   * Finalize the assistant message and close the turn. Safe to call once; a
+   * second call is a no-op.
    *
-   * Persists the final suffix and closes the durable handle (flush + close)
-   * so the mirror session survives restarts.
+   * Releases the write handle so the mirror survives restarts: the handle's
+   * close() drains the routed live buffer (the persistence backend writes
+   * every appended event live) before releasing the lease. The store entry
+   * stays for the process lifetime (the delegation panel lists live mirrors);
+   * the publication effect's disposer detaches the session and closes the
+   * data again at fiber teardown — idempotent.
    *
    * @param outcome - terminal disposition to record on `turn/end`.
    */
@@ -659,7 +666,7 @@ var SessionMirror = class {
     const turn = this.turns.get(runId);
     if (turn === void 0 || turn.closed) return;
     turn.closed = true;
-    const { session } = turn;
+    const { session, data } = turn;
     try {
       for (const [, open] of turn.openToolCalls) {
         session.append("tool/result", serializable({
@@ -693,52 +700,20 @@ var SessionMirror = class {
       }
       session.append("step/end", { turn: turn.turn, step: turn.step });
       session.append("turn/end", { turn: turn.turn, reason: toTurnEndReason(outcome) });
-      try {
-        await this.persistSuffix(turn);
-      } finally {
-        if (turn.handle !== void 0) {
-          await turn.handle.close();
-        }
-      }
     } catch (err) {
       this.logger.warn(
         `subagent-antigravity-acp: mirror close failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
       );
     } finally {
-      if (turn.handle !== void 0) {
-        try {
-          await turn.handle.close();
-        } catch {
-        }
-        turn.handle = void 0;
+      try {
+        await turn.data.close();
+      } catch (err) {
+        this.logger.warn(
+          `subagent-antigravity-acp: mirror data release failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
+        );
       }
       this.turns.delete(runId);
     }
-  }
-  /**
-   * Append the unsaved event suffix to the durable persistence handle.
-   * Mirrors the agent-loop's `appendUnstoredSuffix` pattern.
-   *
-   * Serialized through a per-turn promise chain: concurrent callers (an
-   * update overlapping another update, or close overlapping an update) chain
-   * onto the previous append so snapshot + append + storedCount advance run
-   * strictly in order. Without this, two overlapping calls snapshot the same
-   * seq range, the second append trips `assertContiguous` ("append seq
-   * mismatch"), events are dropped, and a close-raced failure skips the
-   * handle close and leaks the write lock.
-   */
-  persistSuffix(turn) {
-    const next = turn.persistChain.then(async () => {
-      if (turn.handle === void 0) return;
-      const suffix = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount));
-      if (suffix.length > 0) {
-        await turn.handle.append(suffix);
-        turn.storedCount += suffix.length;
-      }
-    });
-    turn.persistChain = next.catch(() => {
-    });
-    return next;
   }
   foldUpdate(turn, update) {
     const { session } = turn;
@@ -1065,8 +1040,9 @@ var AcpAntigravityProvider = class {
     });
     const runId = randomUUID2();
     const sessionsStore = typeof this.deps.sessions === "function" ? this.deps.sessions() : this.deps.sessions;
-    const persistSvc = typeof this.deps.sessionPersistence === "function" ? this.deps.sessionPersistence() : this.deps.sessionPersistence;
-    const mirror = sessionsStore === void 0 ? void 0 : new SessionMirror(sessionsStore, this.deps.logger, persistSvc);
+    const sessionDataSvc = typeof this.deps.sessionData === "function" ? this.deps.sessionData() : this.deps.sessionData;
+    const effectFn = this.deps.effect;
+    const mirror = sessionsStore !== void 0 && sessionDataSvc !== void 0 && effectFn !== void 0 ? new SessionMirror(sessionsStore, this.deps.logger, sessionDataSvc, effectFn) : void 0;
     client.setPermissionHandler(async (req) => resolvePermission(req));
     let cancelled = false;
     let abortTimer = null;
@@ -2085,7 +2061,7 @@ import { readFile } from "node:fs/promises";
 import { zstdDecompressSync } from "node:zlib";
 var MIRROR_PROVIDER = "subagent-antigravity-acp";
 var ZSTD_MAGIC = Buffer.from([40, 181, 47, 253]);
-function decodeZstdContainer(raw) {
+function decodeZstdContainer(raw, logger) {
   const offsets = [];
   for (let i = 0; i + 4 <= raw.length; i++) {
     if (raw[i] === 40 && raw[i + 1] === 181 && raw[i + 2] === 47 && raw[i + 3] === 253) {
@@ -2099,20 +2075,33 @@ function decodeZstdContainer(raw) {
       return raw.toString("utf8");
     }
   }
+  const MAX_END_WALK = 64;
   const chunks = [];
   for (let k = 0; k < offsets.length; k++) {
     const start = offsets[k];
-    try {
-      chunks.push(zstdDecompressSync(raw.subarray(start)).toString("utf8"));
-    } catch {
+    let decoded = false;
+    for (let e = k + 1; e <= Math.min(k + MAX_END_WALK, offsets.length); e++) {
+      const end = e < offsets.length ? offsets[e] : raw.length;
+      if (end <= start) continue;
+      try {
+        chunks.push(zstdDecompressSync(raw.subarray(start, end)).toString("utf8"));
+        decoded = true;
+        break;
+      } catch {
+      }
+    }
+    if (!decoded) {
+      logger?.warn(
+        `subagent-antigravity-acp: undecodable zstd region at offset ${String(start)} \u2014 no decodable frame (false-positive magic or corrupt data); skipped`
+      );
     }
   }
   return chunks.join("");
 }
-async function readSessionLogText(path) {
+async function readSessionLogText(path, logger) {
   const raw = await readFile(path);
   if (raw.length >= 4 && raw.subarray(0, 4).equals(ZSTD_MAGIC)) {
-    return decodeZstdContainer(raw);
+    return decodeZstdContainer(raw, logger);
   }
   if (path.endsWith(".zstd")) {
     return raw.toString("utf8");
@@ -2136,7 +2125,7 @@ function parseEventLines(text) {
 async function readColdEvents(location, sessionId, logger) {
   if (location !== void 0 && location.kind === "jsonl" && location.path !== void 0) {
     try {
-      const text = await readSessionLogText(location.path);
+      const text = await readSessionLogText(location.path, logger);
       return parseEventLines(text);
     } catch (error) {
       logger?.warn(
@@ -2558,10 +2547,15 @@ var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
             quotaGate: this.quotaGate,
             approval: () => ctx.get("approval"),
             // I6: Pass live getters so a late-loading or restarting
-            // sessions/sessionPersistence service is picked up on the next
-            // delegation instead of being snapshotted once at startup.
+            // sessions/sessionData service is picked up on the next delegation
+            // instead of being snapshotted once at startup. The effect seam
+            // lets the mirror register its enter/announce publication as a
+            // fiber-owned effect (DSH 0.3 session construction).
             sessions: () => ctx.get("sessions"),
-            sessionPersistence: () => ctx.get("sessionPersistence"),
+            sessionData: () => ctx.get("sessionData"),
+            effect: (execute, label) => {
+              void ctx.effect(execute, label);
+            },
             logger: ctx.logger("subagent-antigravity-acp"),
             spawnAcpProcess: (opts) => {
               const child = spawn(opts.executable, opts.args, {
