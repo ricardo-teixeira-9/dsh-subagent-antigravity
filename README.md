@@ -18,7 +18,8 @@ This plugin is the one in its category that **thinks before it spends**: it prob
 
 ## Prerequisites
 
-- DeepSeek Harness **0.2.2-rc.5 or newer** (peer range `>=0.2.2-rc.5 <0.3`).
+- DeepSeek Harness **0.3.0-rc.4 or newer** in the 0.3.x line (`engines.dsh ^0.3.0-rc.4`). DSH 0.2.x is **not** supported: the plugin requires the 0.3 session-data layer for ACP mirror sessions.
+- Node **24.22.3+** (24.x line) or **26.13.1+** (DSH 0.3's requirement).
 - The official **`agy` CLI** installed and signed in (`agy login`), available on `PATH` (or set `command` in the plugin config).
 - Headless permission allow-rules in `~/.gemini/antigravity-cli/settings.json` so `agy -p` can read files and run commands without prompting:
 
@@ -107,7 +108,7 @@ The Antigravity sidebar panel shows the current quota per bucket and lets you **
 
 ```sh
 npm run typecheck   # tsc --noEmit (requires a resolvable DSH installation)
-npm test            # node --test on the pure quota logic (type stripping)
+npm test            # node --test on the host unit tests (type stripping)
 npm run build       # esbuild bundles for host (ESM, node22) + client (browser)
 ```
 
