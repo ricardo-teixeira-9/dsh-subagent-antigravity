@@ -381,6 +381,21 @@ var strictMirrorStepList = () => ({
   create: () => import_zod.z.array(mirrorStepSchema()),
   jsonSchema: { type: "array", items: { type: "object", additionalProperties: true } }
 });
+var mirrorEventsItemSchema = () => import_zod.z.union([
+  import_zod.z.object({ type: import_zod.z.literal("ready") }),
+  import_zod.z.object({ type: import_zod.z.literal("changed"), parentSessionId: import_zod.z.string() })
+]);
+var strictMirrorEventsItem = () => ({
+  mode: "strict",
+  typeSymbol: `${PACKAGE}#MirrorEventsItem`,
+  create: mirrorEventsItemSchema,
+  jsonSchema: {
+    anyOf: [
+      { type: "object", properties: { type: { type: "string", const: "ready" } }, required: ["type"], additionalProperties: false },
+      { type: "object", properties: { type: { type: "string", const: "changed" }, parentSessionId: { type: "string" } }, required: ["type", "parentSessionId"], additionalProperties: false }
+    ]
+  }
+});
 var setQuotaConfigInputSchema = () => import_zod.z.object({
   enabled: import_zod.z.boolean().optional(),
   thresholdPercent: import_zod.z.number().optional(),
@@ -459,6 +474,19 @@ var CONTRIBUTION = createTypertRemoteInfo({
       invocation: { kind: "direct" },
       parameters: [param("sessionId", strictString())],
       result: strictMirrorStepList()
+    },
+    // The side card's live push channel: a Typert Remote STREAM method (the
+    // gateway delivers every yielded item over the /api/remote.mux WebSocket
+    // as the host produces it — the same carrier the live session views use).
+    // Calling it on the mounted namespace returns a stream handle instead of
+    // a promise; watchMirrors() below owns its lifecycle.
+    "antigravityUseCases/mirrorEvents": {
+      service: SERVICE,
+      description: "Stream ACP mirror-run change notifications for one parent session (side-card live updates).",
+      invocation: { kind: "direct" },
+      mode: "stream",
+      parameters: [param("parentSessionId", strictString())],
+      result: strictMirrorEventsItem()
     },
     "antigravityUseCases/setQuotaConfig": {
       service: SERVICE,
@@ -602,9 +630,14 @@ function apply(ctx) {
   let mounted;
   const handle = () => {
     mounted ??= (async () => {
-      await ctx.remote.$mount(CONTRIBUTION);
-      return ctx.get(`remote.${NAMESPACE}`);
-    })().catch(() => void 0);
+      try {
+        await ctx.remote.$mount(CONTRIBUTION);
+        return ctx.get(`remote.${NAMESPACE}`);
+      } catch {
+        mounted = void 0;
+        return void 0;
+      }
+    })();
     return mounted;
   };
   const call = async (method, ...args) => {
@@ -619,6 +652,58 @@ function apply(ctx) {
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : t("loadError") };
     }
+  };
+  const watchMirrors = (parentSessionId, handlers) => {
+    let disposed = false;
+    let stream;
+    let retryTimer;
+    let attempt = 0;
+    const scheduleRetry = () => {
+      if (disposed || retryTimer !== void 0) return;
+      attempt += 1;
+      const delay = Math.min(500 * 2 ** (attempt - 1), 15e3);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = void 0;
+        void open();
+      }, delay);
+    };
+    const open = async () => {
+      if (disposed) return;
+      const ns = await handle();
+      if (disposed) return;
+      const method = ns === void 0 ? void 0 : ns["mirrorEvents"];
+      if (typeof method !== "function") {
+        scheduleRetry();
+        return;
+      }
+      try {
+        const current = method.call(ns, parentSessionId);
+        stream = current;
+        for await (const item of current) {
+          if (disposed) break;
+          const type = item?.type;
+          if (type === "ready") {
+            attempt = 0;
+            handlers.onReady();
+          } else if (type === "changed") {
+            handlers.onChanged();
+          }
+        }
+      } catch {
+      } finally {
+        stream = void 0;
+      }
+      if (!disposed) scheduleRetry();
+    };
+    void open();
+    return () => {
+      disposed = true;
+      if (retryTimer !== void 0) {
+        window.clearTimeout(retryTimer);
+        retryTimer = void 0;
+      }
+      stream?.dispose();
+    };
   };
   ctx.effect(() => ctx.slots.inject("main", () => ctx.slots.register({
     name: "main",
@@ -658,6 +743,9 @@ function apply(ctx) {
     children: {},
     inject: () => ({
       mirrorsForSession: (parentSessionId) => call("mirrorsForSession", parentSessionId),
+      // Live push channel: opens the host's mirrorEvents stream for this
+      // session; onReady/onChanged are coalesced wake-ups (see watchMirrors).
+      watchMirrors,
       // The session-panel section renderer does not pass a locale bind as a
       // prop (unlike the list slots), so supply it via inject; without it the
       // component's `t` falls back to identity and prints raw locale keys.
@@ -1350,30 +1438,78 @@ function DelegationChevron(props) {
 function DelegationSection(props) {
   const { createElement: h } = import_react.default;
   const t = props.t ?? ((key) => key);
-  const api = props;
+  const api = import_react.default.useMemo(() => props, []);
   const sessionId = typeof props.sessionId === "string" ? props.sessionId : "";
   const [state, setState] = import_react.default.useState({ status: "loading", runs: [] });
   const [expandedId, setExpandedId] = import_react.default.useState(null);
   const [expandedSteps, setExpandedSteps] = import_react.default.useState(/* @__PURE__ */ new Set());
-  const refresh = import_react.default.useCallback(async () => {
-    if (!sessionId) {
-      setState({ status: "ready", runs: [] });
+  const sessionIdRef = import_react.default.useRef(sessionId);
+  const genRef = import_react.default.useRef(0);
+  const inFlightRef = import_react.default.useRef(false);
+  const dirtyRef = import_react.default.useRef(false);
+  const runRefresh = import_react.default.useCallback(async (targetSessionId, gen) => {
+    if (targetSessionId === "") {
+      if (gen === genRef.current) setState({ status: "ready", runs: [] });
       return;
     }
-    const result = await api.mirrorsForSession(sessionId);
-    if (!result.ok) {
-      setState({ status: "error", runs: [], error: result.error });
+    if (inFlightRef.current) {
+      dirtyRef.current = true;
       return;
     }
-    setState({ status: "ready", runs: result.value });
-  }, [api, sessionId]);
+    inFlightRef.current = true;
+    try {
+      let session = targetSessionId;
+      let generation = gen;
+      for (; ; ) {
+        const result = await api.mirrorsForSession(session);
+        if (generation === genRef.current) {
+          if (result.ok) {
+            setState({ status: "ready", runs: result.value });
+          } else {
+            setState((prev) => prev.status === "ready" ? { ...prev, error: result.error } : { status: "error", runs: [], error: result.error });
+          }
+        }
+        if (!dirtyRef.current) return;
+        dirtyRef.current = false;
+        session = sessionIdRef.current;
+        generation = genRef.current;
+        if (session === "") {
+          if (generation === genRef.current) setState({ status: "ready", runs: [] });
+          return;
+        }
+      }
+    } finally {
+      inFlightRef.current = false;
+    }
+  }, [api]);
   import_react.default.useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    sessionIdRef.current = sessionId;
+    genRef.current += 1;
+    return () => {
+      genRef.current += 1;
+    };
+  }, [sessionId]);
   import_react.default.useEffect(() => {
-    const id = window.setInterval(() => void refresh(), 5e3);
-    return () => window.clearInterval(id);
-  }, [refresh]);
+    void runRefresh(sessionId, genRef.current);
+  }, [runRefresh, sessionId]);
+  import_react.default.useEffect(() => {
+    if (!sessionId) return;
+    let timer;
+    const schedule = () => {
+      if (timer !== void 0) return;
+      timer = window.setTimeout(() => {
+        timer = void 0;
+        void runRefresh(sessionIdRef.current, genRef.current);
+      }, 250);
+    };
+    const stop = api.watchMirrors(sessionId, { onReady: schedule, onChanged: schedule });
+    const poll = window.setInterval(() => void runRefresh(sessionIdRef.current, genRef.current), 3e4);
+    return () => {
+      stop();
+      window.clearInterval(poll);
+      if (timer !== void 0) window.clearTimeout(timer);
+    };
+  }, [api, sessionId, runRefresh]);
   const stepLabel = (kind) => {
     switch (kind) {
       case "prompt":
@@ -1390,10 +1526,19 @@ function DelegationSection(props) {
   };
   if (state.status === "loading") return h("p", { style: mutedStyle }, t("mirrorsLoading"));
   if (state.status === "error") return h("p", { style: errorStyle }, state.error ?? t("loadError"));
-  if (state.runs.length === 0) return h("p", { style: mutedStyle }, t("delegationsEmpty"));
+  const failureWarning = state.error !== void 0 ? h("p", { style: warningStyle }, state.error) : null;
+  if (state.runs.length === 0) {
+    return failureWarning !== null ? h(
+      "div",
+      { style: { display: "flex", flexDirection: "column", gap: 4 } },
+      failureWarning,
+      h("p", { style: mutedStyle }, t("delegationsEmpty"))
+    ) : h("p", { style: mutedStyle }, t("delegationsEmpty"));
+  }
   return h(
     "div",
     { style: { display: "flex", flexDirection: "column", gap: 4 } },
+    failureWarning,
     state.runs.map((run) => h(
       "div",
       { key: run.sessionId },

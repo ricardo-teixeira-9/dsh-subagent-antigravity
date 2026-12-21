@@ -342,6 +342,27 @@ const strictMirrorStepList = () => ({
   jsonSchema: { type: 'array' as const, items: { type: 'object' as const, additionalProperties: true } },
 })
 
+/** One `mirrorEvents` stream item: a generation-ready wake or a change wake.
+ *  Items carry no run data — the client re-reads the folded list through
+ *  `mirrorsForSession`, which always sees every event appended before its
+ *  wake. Mirrors the host's `MirrorEventsItem` (host/mirror-events.ts). */
+const mirrorEventsItemSchema = () => z.union([
+  z.object({ type: z.literal('ready') }),
+  z.object({ type: z.literal('changed'), parentSessionId: z.string() }),
+])
+
+const strictMirrorEventsItem = () => ({
+  mode: 'strict' as const,
+  typeSymbol: `${PACKAGE}#MirrorEventsItem`,
+  create: mirrorEventsItemSchema,
+  jsonSchema: {
+    anyOf: [
+      { type: 'object' as const, properties: { type: { type: 'string' as const, const: 'ready' } }, required: ['type'], additionalProperties: false },
+      { type: 'object' as const, properties: { type: { type: 'string' as const, const: 'changed' }, parentSessionId: { type: 'string' as const } }, required: ['type', 'parentSessionId'], additionalProperties: false },
+    ],
+  },
+})
+
 const setQuotaConfigInputSchema = () => z.object({
   enabled: z.boolean().optional(),
   thresholdPercent: z.number().optional(),
@@ -428,6 +449,19 @@ const CONTRIBUTION = createTypertRemoteInfo({
       invocation: { kind: 'direct' },
       parameters: [param('sessionId', strictString())],
       result: strictMirrorStepList(),
+    },
+    // The side card's live push channel: a Typert Remote STREAM method (the
+    // gateway delivers every yielded item over the /api/remote.mux WebSocket
+    // as the host produces it — the same carrier the live session views use).
+    // Calling it on the mounted namespace returns a stream handle instead of
+    // a promise; watchMirrors() below owns its lifecycle.
+    'antigravityUseCases/mirrorEvents': {
+      service: SERVICE,
+      description: 'Stream ACP mirror-run change notifications for one parent session (side-card live updates).',
+      invocation: { kind: 'direct' },
+      mode: 'stream',
+      parameters: [param('parentSessionId', strictString())],
+      result: strictMirrorEventsItem(),
     },
     'antigravityUseCases/setQuotaConfig': {
       service: SERVICE,
@@ -579,9 +613,18 @@ export function apply(ctx: ClientContext): void {
   let mounted: Promise<RemoteHandle | undefined> | undefined
   const handle = (): Promise<RemoteHandle | undefined> => {
     mounted ??= (async () => {
-      await ctx.remote.$mount(CONTRIBUTION)
-      return ctx.get(`remote.${NAMESPACE}`) as RemoteHandle | undefined
-    })().catch(() => undefined)
+      try {
+        await ctx.remote.$mount(CONTRIBUTION)
+        return ctx.get(`remote.${NAMESPACE}`) as RemoteHandle | undefined
+      } catch {
+        // Transient mount failure (gateway busy, page still booting): forget
+        // the cached promise so the next caller — the panel's next action or
+        // watchMirrors' retry ladder — re-attempts $mount instead of reading
+        // a cached `undefined` forever.
+        mounted = undefined
+        return undefined
+      }
+    })()
     return mounted
   }
 
@@ -596,6 +639,85 @@ export function apply(ctx: ClientContext): void {
       return { ok: false, error: result.error?.message ?? t('loadError') }
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : t('loadError') }
+    }
+  }
+
+  /**
+   * Open the host's live mirror-change stream (`antigravityUseCases/mirrorEvents`,
+   * a Typert Remote stream method) for one parent session and keep it open
+   * for the side card's lifetime.
+   *
+   * `handlers.onReady` fires once per stream generation right after the host
+   * subscription is live — refetch then to close the mount→subscribe race.
+   * `handlers.onChanged` fires once per coalesced batch of mirror changes.
+   * The host yields wake-ups only; the payloads come from the existing
+   * `mirrorsForSession` RPC.
+   *
+   * A lost generation (carrier loss, host restart, peer end) ends iteration;
+   * this retries with exponential backoff (500 ms → 15 s cap) while the
+   * section is mounted, resetting the ladder after every successful ready.
+   * The returned disposer stops the ladder and cancels the open stream.
+   */
+  const watchMirrors = (
+    parentSessionId: string,
+    handlers: { onReady(): void; onChanged(): void },
+  ): (() => void) => {
+    let disposed = false
+    let stream: (AsyncIterable<unknown> & { dispose(): void }) | undefined
+    let retryTimer: number | undefined
+    let attempt = 0
+
+    const scheduleRetry = (): void => {
+      if (disposed || retryTimer !== undefined) return
+      attempt += 1
+      const delay = Math.min(500 * 2 ** (attempt - 1), 15_000)
+      retryTimer = window.setTimeout(() => {
+        retryTimer = undefined
+        void open()
+      }, delay)
+    }
+
+    const open = async (): Promise<void> => {
+      if (disposed) return
+      const ns = await handle()
+      if (disposed) return
+      const method = ns === undefined
+        ? undefined
+        : (ns as unknown as Record<string, unknown>)['mirrorEvents']
+      if (typeof method !== 'function') { scheduleRetry(); return }
+      try {
+        const current = (method as (id: string) => AsyncIterable<unknown> & { dispose(): void })
+          .call(ns, parentSessionId)
+        stream = current
+        for await (const item of current) {
+          if (disposed) break
+          const type = (item as { type?: unknown } | null | undefined)?.type
+          if (type === 'ready') {
+            attempt = 0
+            handlers.onReady()
+          } else if (type === 'changed') {
+            handlers.onChanged()
+          }
+        }
+        // The host ended the generation (peer disposal or stream close):
+        // fall through to the retry ladder unless the section went away.
+      } catch {
+        // Carrier loss or host failure: the retry ladder covers it.
+      } finally {
+        stream = undefined
+      }
+      if (!disposed) scheduleRetry()
+    }
+
+    void open()
+
+    return () => {
+      disposed = true
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+      stream?.dispose()
     }
   }
 
@@ -652,6 +774,9 @@ export function apply(ctx: ClientContext): void {
     children: {},
     inject: () => ({
       mirrorsForSession: (parentSessionId: string) => call<MirrorRun[]>('mirrorsForSession', parentSessionId),
+      // Live push channel: opens the host's mirrorEvents stream for this
+      // session; onReady/onChanged are coalesced wake-ups (see watchMirrors).
+      watchMirrors,
       // The session-panel section renderer does not pass a locale bind as a
       // prop (unlike the list slots), so supply it via inject; without it the
       // component's `t` falls back to identity and prints raw locale keys.
@@ -1284,30 +1409,128 @@ function DelegationChevron(props: { open: boolean }) {
 function DelegationSection(props: Record<string, unknown>) {
   const { createElement: h } = React
   const t = (props.t as (key: string) => string) ?? ((key: string) => key)
-  const api = props as unknown as {
+  // Stable api object: the slot passes a fresh `props` object on every parent
+  // re-render, so depending on it directly would restart the live stream
+  // (and its retry ladder) on every render. Memoize once; the underlying
+  // `call`/`watchMirrors` closures are stable for the section's lifetime.
+  const api = React.useMemo(() => props as unknown as {
     mirrorsForSession(parentSessionId: string): Promise<{ ok: true; value: MirrorRun[] } | { ok: false; error: string }>
-  }
+    watchMirrors(parentSessionId: string, handlers: { onReady(): void; onChanged(): void }): () => void
+  }, [])
   const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
   const [state, setState] = React.useState<{ status: 'loading' | 'ready' | 'error'; runs: MirrorRun[]; error?: string }>({ status: 'loading', runs: [] })
   const [expandedId, setExpandedId] = React.useState<string | null>(null)
   const [expandedSteps, setExpandedSteps] = React.useState<Set<string>>(new Set())
 
-  const refresh = React.useCallback(async () => {
-    if (!sessionId) { setState({ status: 'ready', runs: [] }); return }
-    const result = await api.mirrorsForSession(sessionId)
-    if (!result.ok) { setState({ status: 'error', runs: [], error: result.error }); return }
-    setState({ status: 'ready', runs: result.value })
-  }, [api, sessionId])
+  // Refetch coordination: single-flight + per-session generation guard +
+  // trailing dirty coalesce. Stream wakes and the safety-net poll can overlap
+  // with a fetch already in flight, so:
+  // - only one fetch runs at a time (inFlightRef); wakes that land during one
+  //   set dirtyRef and earn exactly ONE trailing re-run (no pile-up),
+  // - every fetch carries the generation captured at call time; a response
+  //   whose generation no longer matches (the watched session changed, or the
+  //   section unmounted mid-flight) is dropped, never overwriting current
+  //   state — including the A→B→A switch, where a late A response must not
+  //   clobber the newer B (or newer A) state,
+  // - a stale response with a pending dirty flag still hands over to one
+  //   trailing fetch at the CURRENT session/generation.
+  const sessionIdRef = React.useRef(sessionId)
+  const genRef = React.useRef(0)
+  const inFlightRef = React.useRef(false)
+  const dirtyRef = React.useRef(false)
 
-  React.useEffect(() => { void refresh() }, [refresh])
+  const runRefresh = React.useCallback(async (targetSessionId: string, gen: number): Promise<void> => {
+    if (targetSessionId === '') {
+      // Nothing watched: nothing to fetch; only clear if this generation is
+      // still current.
+      if (gen === genRef.current) setState({ status: 'ready', runs: [] })
+      return
+    }
+    if (inFlightRef.current) {
+      // A fetch is already running: remember another is due and let the
+      // in-flight one re-run once when it settles.
+      dirtyRef.current = true
+      return
+    }
+    inFlightRef.current = true
+    try {
+      let session = targetSessionId
+      let generation = gen
+      for (;;) {
+        const result = await api.mirrorsForSession(session)
+        // Apply only a response of the CURRENT generation; a stale one is
+        // dropped (the dirty hand-over below still honours pending wakes).
+        if (generation === genRef.current) {
+          if (result.ok) {
+            setState({ status: 'ready', runs: result.value })
+          } else {
+            // Transient failure: never wipe what is on screen — an open
+            // transcript stays and the failure shows as a non-destructive
+            // warning; only a cold load with nothing to keep falls to the
+            // error state.
+            setState((prev) => prev.status === 'ready'
+              ? { ...prev, error: result.error }
+              : { status: 'error', runs: [], error: result.error })
+          }
+        }
+        // Trailing coalesce: wakes that landed during this fetch earn one
+        // more fetch, at the CURRENT session/generation.
+        if (!dirtyRef.current) return
+        dirtyRef.current = false
+        session = sessionIdRef.current
+        generation = genRef.current
+        if (session === '') {
+          if (generation === genRef.current) setState({ status: 'ready', runs: [] })
+          return
+        }
+      }
+    } finally {
+      inFlightRef.current = false
+    }
+  }, [api])
 
-  // Auto-refresh so the list stays current like the Subagents tab (which is
-  // push-reactive). The plugin's mirror data is an RPC with no host->client
-  // event, so poll lightly instead of shipping a manual Refresh button.
+  // Per-session generation guard: bumped on session change AND unmount, so
+  // in-flight responses of the old session (or of an unmounted section) are
+  // dropped. React runs every effect cleanup before any new setup, and this
+  // effect is declared first, so sessionIdRef/generation are current when the
+  // initial fetch below captures them.
   React.useEffect(() => {
-    const id = window.setInterval(() => void refresh(), 5000)
-    return () => window.clearInterval(id)
-  }, [refresh])
+    sessionIdRef.current = sessionId
+    genRef.current += 1
+    return () => { genRef.current += 1 }
+  }, [sessionId])
+
+  // Initial fetch on mount (and whenever the watched session changes).
+  React.useEffect(() => { void runRefresh(sessionId, genRef.current) }, [runRefresh, sessionId])
+
+  // Live push — the primary update path. The host streams a wake per
+  // coalesced batch of mirror changes (new run, appended step, terminal
+  // state) over the gateway's Remote stream mux; refetch the folded list,
+  // coalescing bursts into one fetch per 250 ms window. The 'ready' wake
+  // refetches once per stream generation, closing the mount→subscribe race.
+  // A lost generation retries on the watchMirrors side (exponential backoff).
+  React.useEffect(() => {
+    if (!sessionId) return
+    let timer: number | undefined
+    const schedule = (): void => {
+      if (timer !== undefined) return
+      timer = window.setTimeout(() => {
+        timer = undefined
+        void runRefresh(sessionIdRef.current, genRef.current)
+      }, 250)
+    }
+    const stop = api.watchMirrors(sessionId, { onReady: schedule, onChanged: schedule })
+    // Slow safety net (push is primary): covers a stream generation lost
+    // without its retry landing, and keeps relative timestamps fresh between
+    // changes. It lives inside this effect so it never runs for an empty
+    // session.
+    const poll = window.setInterval(() => void runRefresh(sessionIdRef.current, genRef.current), 30_000)
+    return () => {
+      stop()
+      window.clearInterval(poll)
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [api, sessionId, runRefresh])
 
   const stepLabel = (kind: MirrorStep['kind']): string => {
     switch (kind) {
@@ -1321,9 +1544,22 @@ function DelegationSection(props: Record<string, unknown>) {
 
   if (state.status === 'loading') return h('p', { style: mutedStyle }, t('mirrorsLoading'))
   if (state.status === 'error') return h('p', { style: errorStyle }, state.error ?? t('loadError'))
-  if (state.runs.length === 0) return h('p', { style: mutedStyle }, t('delegationsEmpty'))
+  // A failed refetch never wipes what is on screen: the runs stay and the
+  // failure shows as a non-destructive warning above them.
+  const failureWarning = state.error !== undefined
+    ? h('p', { style: warningStyle }, state.error)
+    : null
+  if (state.runs.length === 0) {
+    return failureWarning !== null
+      ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+          failureWarning,
+          h('p', { style: mutedStyle }, t('delegationsEmpty')),
+        )
+      : h('p', { style: mutedStyle }, t('delegationsEmpty'))
+  }
 
   return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+    failureWarning,
     state.runs.map(run => h('div', { key: run.sessionId },
       h('button', {
         type: 'button',

@@ -562,3 +562,84 @@ describe('SessionMirror tool_call_update semantics (I2 regression)', () => {
     assert.ok(text.length > 15 * 1024 * 1024, `text length ${text.length} suspiciously small`)
   })
 })
+
+// ---------------------------------------------------------------------------
+// Live-change notifications (the mirrorEvents push channel's host side).
+// ---------------------------------------------------------------------------
+
+/** Harness whose SessionMirror records every onChange(parentSessionId) wake. */
+function makeChangeHarness(): Harness & { changes: string[] } {
+  const ops: Ops = []
+  const store = new FakeSessionStore(ops)
+  const service = new FakeSessionDataService(ops)
+  const { effect, cleanups } = makeEffect(ops)
+  const changes: string[] = []
+  const mirror = new SessionMirror(
+    store as unknown as SessionStore,
+    fakeLogger,
+    service as unknown as SessionDataService,
+    effect,
+    (parentSessionId: string) => { changes.push(parentSessionId) },
+  )
+  return { store, service, ops, cleanups, mirror, changes }
+}
+
+describe('SessionMirror change notifications', () => {
+  it('notifies the parent session once when a run opens', async () => {
+    const h = makeChangeHarness()
+    const ok = await h.mirror.open('run-n1', { parentSessionId: PARENT, cwd: '/tmp/child', model: 'm', prompt: 'p' })
+    assert.equal(ok, true)
+    assert.deepEqual(h.changes, [String(PARENT)])
+  })
+
+  it('notifies on appended steps (tool call, terminal result) but stays silent on streamed chunks', async () => {
+    const h = makeChangeHarness()
+    await h.mirror.open('run-n2', { parentSessionId: PARENT, cwd: '/tmp/child', model: 'm', prompt: 'p' })
+    assert.equal(h.changes.length, 1, 'the open wake is the only one so far')
+    // Streamed text/reasoning chunks accumulate in memory; the folded view
+    // does not change until close, so they must NOT wake subscribers.
+    h.mirror.update('run-n2', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hello' } })
+    h.mirror.update('run-n2', { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'hmm' } })
+    h.mirror.update('run-n2', { sessionUpdate: 'usage_update' })
+    assert.equal(h.changes.length, 1, 'silent folds must not notify')
+    // A tool call appends an event: one wake.
+    h.mirror.update('run-n2', { sessionUpdate: 'tool_call', toolCallId: 'tc-n', name: 'read_file' })
+    assert.equal(h.changes.length, 2)
+    // A status-less update keeps the call open (no append): still silent.
+    h.mirror.update('run-n2', { sessionUpdate: 'tool_call_update', toolCallId: 'tc-n', content: [{ type: 'text', text: 'partial' }] })
+    assert.equal(h.changes.length, 2, 'a non-terminal update appends nothing')
+    // The terminal update appends the tool result: one wake.
+    h.mirror.update('run-n2', { sessionUpdate: 'tool_call_update', toolCallId: 'tc-n', status: 'completed', content: [{ type: 'text', text: 'done' }] })
+    assert.equal(h.changes.length, 3)
+    // Close appends the assistant message + turn bracket: one final wake.
+    await h.mirror.close('run-n2', { kind: 'completed' })
+    assert.equal(h.changes.length, 4)
+    assert.ok(h.changes.every((parent) => parent === String(PARENT)), 'every wake names the parent session')
+  })
+
+  it('notifies once on close even when the run had no other activity', async () => {
+    const h = makeChangeHarness()
+    await h.mirror.open('run-n3', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'p' })
+    await h.mirror.close('run-n3', { kind: 'aborted' })
+    assert.deepEqual(h.changes, [String(PARENT), String(PARENT)])
+  })
+
+  it('contains a throwing onChange: the delegation path never sees it', async () => {
+    const ops: Ops = []
+    const store = new FakeSessionStore(ops)
+    const service = new FakeSessionDataService(ops)
+    const { effect } = makeEffect(ops)
+    const mirror = new SessionMirror(
+      store as unknown as SessionStore,
+      fakeLogger,
+      service as unknown as SessionDataService,
+      effect,
+      () => { throw new Error('broken notifier') },
+    )
+    // open() must still succeed and return true despite the throwing seam.
+    const ok = await mirror.open('run-n4', { parentSessionId: PARENT, cwd: '/tmp/child', model: '', prompt: 'p' })
+    assert.equal(ok, true)
+    mirror.update('run-n4', { sessionUpdate: 'tool_call', toolCallId: 'tc-x', name: 'x' })
+    await mirror.close('run-n4', { kind: 'completed' })
+  })
+})

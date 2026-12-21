@@ -116,6 +116,15 @@ export interface AcpProviderDeps {
    * skipped.
    */
   effect?: MirrorEffect
+  /**
+   * Live-change notification seam: called with the parent session id whenever
+   * a mirror run under it observably changes (new run, appended step, run
+   * close). The host service wires it to the mirror-events bus behind the
+   * `mirrorEvents` Remote stream so the client side card updates live
+   * instead of polling. Optional: without it the mirror still works, it is
+   * simply not push-notified.
+   */
+  onChange?: (parentSessionId: string) => void
   /** Logger for best-effort mirror diagnostics; never fails the run. */
   logger: Logger
 }
@@ -362,7 +371,7 @@ export class AcpAntigravityProvider implements SubagentProvider {
     // service (construction), and an effect registrar (safe enter/announce
     // publication). Any missing → the run simply is not mirrored.
     const mirror = sessionsStore !== undefined && sessionDataSvc !== undefined && effectFn !== undefined
-      ? new SessionMirror(sessionsStore, this.deps.logger, sessionDataSvc, effectFn)
+      ? new SessionMirror(sessionsStore, this.deps.logger, sessionDataSvc, effectFn, this.deps.onChange)
       : undefined
 
     // Wire the permission policy now that the client exists.

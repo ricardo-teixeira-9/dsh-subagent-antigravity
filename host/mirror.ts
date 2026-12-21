@@ -59,6 +59,9 @@ interface MirrorTurn {
    *  live buffer — and closed again, idempotently, by the publication
    *  effect's disposer at fiber teardown. */
   readonly data: SessionData
+  /** Parent session id this run was delegated from (string form), used to
+   *  wake the mirror-change subscribers for the right side card. */
+  readonly parentSessionId: string
   /** Contiguous logical turn counter (ACP emits one turn per delegation). */
   turn: number
   /** Current step within the turn; ACP emits a single step per turn. */
@@ -98,12 +101,35 @@ export class SessionMirror {
   private readonly logger: Logger
   private readonly sessionData: SessionDataService
   private readonly effect: MirrorEffect
+  /** Optional live-change seam: called with the parent session id whenever a
+   *  mirror run observably changes (open success, an appended step, run
+   *  close). Wired by the host service to the mirror-events bus behind the
+   *  `mirrorEvents` Remote stream, so client side cards update live. Never
+   *  fails the delegation: a throwing listener is contained here. */
+  private readonly onChange?: (parentSessionId: string) => void
 
-  constructor(sessions: SessionStore, logger: Logger, sessionData: SessionDataService, effect: MirrorEffect) {
+  constructor(
+    sessions: SessionStore,
+    logger: Logger,
+    sessionData: SessionDataService,
+    effect: MirrorEffect,
+    onChange?: (parentSessionId: string) => void,
+  ) {
     this.sessions = sessions
     this.logger = logger
     this.sessionData = sessionData
     this.effect = effect
+    this.onChange = onChange
+  }
+
+  /** Wake the change subscribers; best-effort, never throws. */
+  private notifyChange(parentSessionId: string): void {
+    if (this.onChange === undefined) return
+    try {
+      this.onChange(parentSessionId)
+    } catch {
+      // Contained: a broken notification path must never fail the delegation.
+    }
   }
 
   /**
@@ -199,6 +225,7 @@ export class SessionMirror {
     const turn: MirrorTurn = {
       session,
       data,
+      parentSessionId: String(opts.parentSessionId),
       turn: 1,
       step: 1,
       openToolCalls: new Map(), anonToolCounter: 0,
@@ -243,6 +270,9 @@ export class SessionMirror {
     }
 
     this.turns.set(runId, turn)
+    // The run is live and listed: wake the side-card subscribers so a new
+    // delegation row appears without waiting for the next poll.
+    this.notifyChange(turn.parentSessionId)
     return true
   }
 
@@ -251,7 +281,12 @@ export class SessionMirror {
     const turn = this.turns.get(runId)
     if (turn === undefined || turn.closed) return
     try {
-      this.foldUpdate(turn, update)
+      // Only updates that APPEND an event change the folded view (tool
+      // calls, tool results); streamed text/reasoning chunks accumulate in
+      // memory and land as one assistant message at close, so they stay
+      // silent here instead of waking a refetch per token chunk.
+      const appended = this.foldUpdate(turn, update)
+      if (appended) this.notifyChange(turn.parentSessionId)
     } catch (err) {
       // A single malformed update must not abort the stream; log and continue.
       // Persistence is the session-data backend's job: once the mirror
@@ -342,10 +377,20 @@ export class SessionMirror {
         )
       }
       this.turns.delete(runId)
+      // The run reached its terminal state: wake the side-card subscribers
+      // (status icon flips, final answer step appears). Runs in the finally
+      // so even a partially failed close reports the state change.
+      this.notifyChange(turn.parentSessionId)
     }
   }
 
-  private foldUpdate(turn: MirrorTurn, update: AcpSessionUpdate): void {
+  /**
+   * Fold one update into the turn.
+   * @returns true when the fold appended at least one session event (the
+   *   folded view changed and subscribers should wake); false for the
+   *   silent chunk/telemetry folds.
+   */
+  private foldUpdate(turn: MirrorTurn, update: AcpSessionUpdate): boolean {
     const { session } = turn
     switch (update.sessionUpdate) {
       case 'agent_message_chunk': {
@@ -361,7 +406,7 @@ export class SessionMirror {
             turn.mirrorCharCount += text.length
           }
         }
-        break
+        return false
       }
       case 'agent_thought_chunk': {
         const content = update.content as { type?: string; text?: string } | undefined
@@ -373,7 +418,7 @@ export class SessionMirror {
             turn.mirrorCharCount += text.length
           }
         }
-        break
+        return false
       }
       case 'tool_call': {
         const call = update as { toolCallId?: string; name?: string; title?: string; kind?: string; rawInput?: unknown; args?: unknown }
@@ -392,7 +437,7 @@ export class SessionMirror {
           arguments: safeJson(call.rawInput ?? call.args ?? {}),
         })
         turn.openToolCalls.set(rawId, { callId, seq: event.seq })
-        break
+        return true
       }
       case 'tool_call_update': {
         const call = update as { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string; rawInput?: unknown; args?: unknown; content?: unknown; rawOutput?: unknown }
@@ -409,21 +454,21 @@ export class SessionMirror {
           for (const key of turn.openToolCalls.keys()) {
             if (key.startsWith('tool-anon-')) lastAnon = key
           }
-          if (lastAnon === undefined) break // no open anonymous call to update
+          if (lastAnon === undefined) return false // no open anonymous call to update
           rawId = lastAnon
         }
         const open = turn.openToolCalls.get(rawId)
-        if (open === undefined) break
+        if (open === undefined) return false
         // A status-less update is NOT terminal: treat it as an intermediate
         // progress note and keep the call open so the final result is captured.
         // Only explicit terminal statuses close the call.
         const status = call.status
-        if (status === undefined) break
+        if (status === undefined) return false
         const isTerminal = status === 'completed' || status === 'failed' || status === 'error' || status === 'cancelled' || status === 'canceled'
         if (!isTerminal) {
           // Record the intermediate update as a progress note (optional)
           // but do NOT close the tool call.
-          break
+          return false
         }
         const isError = status === 'failed' || status === 'error' || status === 'cancelled' || status === 'canceled'
         session.append('tool/result', serializable({
@@ -437,16 +482,16 @@ export class SessionMirror {
           ...(isError ? { error: { name: 'AcpToolError', code: 'tool-failed', reason: `tool status=${status}` } } : {}),
         }), { surfaceOp: 'append' })
         turn.openToolCalls.delete(rawId)
-        break
+        return true
       }
       case 'usage_update': {
         // ACP `usage_update` is quota telemetry, not token usage; ignore for
         // the token-usage field (the mirror records no token accounting it
         // does not actually have).
-        break
+        return false
       }
       default:
-        break
+        return false
     }
   }
 }

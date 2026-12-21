@@ -513,11 +513,26 @@ var SessionMirror = class {
   logger;
   sessionData;
   effect;
-  constructor(sessions, logger, sessionData, effect) {
+  /** Optional live-change seam: called with the parent session id whenever a
+   *  mirror run observably changes (open success, an appended step, run
+   *  close). Wired by the host service to the mirror-events bus behind the
+   *  `mirrorEvents` Remote stream, so client side cards update live. Never
+   *  fails the delegation: a throwing listener is contained here. */
+  onChange;
+  constructor(sessions, logger, sessionData, effect, onChange) {
     this.sessions = sessions;
     this.logger = logger;
     this.sessionData = sessionData;
     this.effect = effect;
+    this.onChange = onChange;
+  }
+  /** Wake the change subscribers; best-effort, never throws. */
+  notifyChange(parentSessionId) {
+    if (this.onChange === void 0) return;
+    try {
+      this.onChange(parentSessionId);
+    } catch {
+    }
   }
   /**
    * Create the mirror child session and open its first turn. Must be called
@@ -595,6 +610,7 @@ var SessionMirror = class {
     const turn = {
       session,
       data,
+      parentSessionId: String(opts.parentSessionId),
       turn: 1,
       step: 1,
       openToolCalls: /* @__PURE__ */ new Map(),
@@ -635,6 +651,7 @@ var SessionMirror = class {
       return false;
     }
     this.turns.set(runId, turn);
+    this.notifyChange(turn.parentSessionId);
     return true;
   }
   /** Fold one ACP `session/update` notification into the open mirror turn. */
@@ -642,7 +659,8 @@ var SessionMirror = class {
     const turn = this.turns.get(runId);
     if (turn === void 0 || turn.closed) return;
     try {
-      this.foldUpdate(turn, update);
+      const appended = this.foldUpdate(turn, update);
+      if (appended) this.notifyChange(turn.parentSessionId);
     } catch (err) {
       this.logger.warn(
         `subagent-antigravity-acp: mirror update failed (${update.sessionUpdate}) for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
@@ -713,8 +731,15 @@ var SessionMirror = class {
         );
       }
       this.turns.delete(runId);
+      this.notifyChange(turn.parentSessionId);
     }
   }
+  /**
+   * Fold one update into the turn.
+   * @returns true when the fold appended at least one session event (the
+   *   folded view changed and subscribers should wake); false for the
+   *   silent chunk/telemetry folds.
+   */
   foldUpdate(turn, update) {
     const { session } = turn;
     switch (update.sessionUpdate) {
@@ -728,7 +753,7 @@ var SessionMirror = class {
             turn.mirrorCharCount += text.length;
           }
         }
-        break;
+        return false;
       }
       case "agent_thought_chunk": {
         const content = update.content;
@@ -740,7 +765,7 @@ var SessionMirror = class {
             turn.mirrorCharCount += text.length;
           }
         }
-        break;
+        return false;
       }
       case "tool_call": {
         const call = update;
@@ -755,7 +780,7 @@ var SessionMirror = class {
           arguments: safeJson(call.rawInput ?? call.args ?? {})
         });
         turn.openToolCalls.set(rawId, { callId, seq: event.seq });
-        break;
+        return true;
       }
       case "tool_call_update": {
         const call = update;
@@ -767,16 +792,16 @@ var SessionMirror = class {
           for (const key of turn.openToolCalls.keys()) {
             if (key.startsWith("tool-anon-")) lastAnon = key;
           }
-          if (lastAnon === void 0) break;
+          if (lastAnon === void 0) return false;
           rawId = lastAnon;
         }
         const open = turn.openToolCalls.get(rawId);
-        if (open === void 0) break;
+        if (open === void 0) return false;
         const status = call.status;
-        if (status === void 0) break;
+        if (status === void 0) return false;
         const isTerminal = status === "completed" || status === "failed" || status === "error" || status === "cancelled" || status === "canceled";
         if (!isTerminal) {
-          break;
+          return false;
         }
         const isError = status === "failed" || status === "error" || status === "cancelled" || status === "canceled";
         session.append("tool/result", serializable({
@@ -790,13 +815,13 @@ var SessionMirror = class {
           ...isError ? { error: { name: "AcpToolError", code: "tool-failed", reason: `tool status=${status}` } } : {}
         }), { surfaceOp: "append" });
         turn.openToolCalls.delete(rawId);
-        break;
+        return true;
       }
       case "usage_update": {
-        break;
+        return false;
       }
       default:
-        break;
+        return false;
     }
   }
 };
@@ -1042,7 +1067,7 @@ var AcpAntigravityProvider = class {
     const sessionsStore = typeof this.deps.sessions === "function" ? this.deps.sessions() : this.deps.sessions;
     const sessionDataSvc = typeof this.deps.sessionData === "function" ? this.deps.sessionData() : this.deps.sessionData;
     const effectFn = this.deps.effect;
-    const mirror = sessionsStore !== void 0 && sessionDataSvc !== void 0 && effectFn !== void 0 ? new SessionMirror(sessionsStore, this.deps.logger, sessionDataSvc, effectFn) : void 0;
+    const mirror = sessionsStore !== void 0 && sessionDataSvc !== void 0 && effectFn !== void 0 ? new SessionMirror(sessionsStore, this.deps.logger, sessionDataSvc, effectFn, this.deps.onChange) : void 0;
     client.setPermissionHandler(async (req) => resolvePermission(req));
     let cancelled = false;
     let abortTimer = null;
@@ -2388,6 +2413,76 @@ function truncate(text, max = 400) {
   return text.length <= max ? text : `${text.slice(0, max)}\u2026`;
 }
 
+// host/mirror-events.ts
+var MirrorChangeBus = class {
+  subscribers = /* @__PURE__ */ new Map();
+  nextId = 0;
+  /**
+   * Register a wake listener for one parent session.
+   * @param parentSessionId - only changes under this parent wake the listener.
+   * @param listener - synchronous wake-up; must not carry run data.
+   * @returns disposer removing this subscription (idempotent).
+   */
+  subscribe(parentSessionId, listener) {
+    const id = this.nextId++;
+    this.subscribers.set(id, { parentSessionId, listener });
+    return () => {
+      this.subscribers.delete(id);
+    };
+  }
+  /**
+   * Wake every subscriber of one parent session. A listener failure is
+   * contained (logged nowhere by design — the mirror path stays best-effort);
+   * remaining subscribers still receive their wake.
+   * @param parentSessionId - the parent whose mirror runs changed.
+   */
+  notify(parentSessionId) {
+    for (const subscriber of [...this.subscribers.values()]) {
+      if (subscriber.parentSessionId !== parentSessionId) continue;
+      try {
+        subscriber.listener();
+      } catch {
+      }
+    }
+  }
+  /** Number of live subscriptions (diagnostics and tests). */
+  get size() {
+    return this.subscribers.size;
+  }
+};
+async function* mirrorChangeStream(bus, parentSessionId, signal) {
+  if (signal.aborted) return;
+  const state = { wakes: 0, wake: void 0 };
+  const unsubscribe = bus.subscribe(parentSessionId, () => {
+    state.wakes += 1;
+    state.wake?.();
+  });
+  const onAbort = () => {
+    const wake = state.wake;
+    state.wake = void 0;
+    wake?.();
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    yield { type: "ready" };
+    while (!signal.aborted) {
+      if (state.wakes === 0) {
+        await new Promise((resolve) => {
+          state.wake = resolve;
+          if (signal.aborted) resolve();
+        });
+        state.wake = void 0;
+      }
+      if (signal.aborted) break;
+      state.wakes = 0;
+      yield { type: "changed", parentSessionId };
+    }
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    unsubscribe();
+  }
+}
+
 // host/types.ts
 var EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
 var AGY_MODES = ["accept-edits", "auto", "plan"];
@@ -2439,7 +2534,7 @@ var DelegatingProvider = class {
     return this.headless.start(request);
   }
 };
-var _delete_dec, _update_dec, _create_dec, _setQuotaConfig_dec, _mirrorSteps_dec, _mirrorsForSession_dec, _mirrors_dec, _setTransport_dec, _setPermissionPreset_dec, _permissionPreset_dec, _transport_dec, _quota_dec, _models_dec, _list_dec, _a, _init, _b;
+var _delete_dec, _update_dec, _create_dec, _setQuotaConfig_dec, _mirrorEvents_dec, _mirrorSteps_dec, _mirrorsForSession_dec, _mirrors_dec, _setTransport_dec, _setPermissionPreset_dec, _permissionPreset_dec, _transport_dec, _quota_dec, _models_dec, _list_dec, _a, _init, _b;
 var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
   constructor(ctx, config) {
     super(ctx, "antigravityUseCases");
@@ -2447,6 +2542,17 @@ var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
     __publicField(this, "ready");
     __publicField(this, "catalog");
     __publicField(this, "quotaGate");
+    /** Live mirror-change hub behind the `mirrorEvents` Remote stream: the ACP
+     *  mirror wakes it on every run change; each open side card subscribes
+     *  through its own stream generation. */
+    __publicField(this, "mirrorChanges", new MirrorChangeBus());
+    /** Aborted when this service's fiber is disposed (plugin reload/unload).
+     *  Open `mirrorEvents` streams join it, so they unwind and their clients
+     *  reconnect to the replacement service instead of blacking out on a bus
+     *  nobody will ever notify again. (The gateway joins carrier/peer signals
+     *  into a stream's cancellation but does not end streams on service-fiber
+     *  disposal on its own.) */
+    __publicField(this, "lifetime", new AbortController());
     __publicField(this, "providerConfig");
     __publicField(this, "transportMode");
     __publicField(this, "readPermissionPreset");
@@ -2535,6 +2641,9 @@ var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
           graceMs: config.graceMs,
           permissionMode: () => config.permissionMode.get()
         };
+        const mirrorChangeNotifier = (parentSessionId) => {
+          this.mirrorChanges.notify(parentSessionId);
+        };
         const headlessProvider = new AntigravityProvider(
           { subprocess: ctx.subprocess, useCases, quotaGate: this.quotaGate },
           this.providerConfig,
@@ -2556,6 +2665,7 @@ var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
             effect: (execute, label) => {
               void ctx.effect(execute, label);
             },
+            onChange: mirrorChangeNotifier,
             logger: ctx.logger("subagent-antigravity-acp"),
             spawnAcpProcess: (opts) => {
               const child = spawn(opts.executable, opts.args, {
@@ -2604,6 +2714,9 @@ var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
         }
       }
     }, "antigravity-use-cases: domain close");
+    ctx.effect(() => () => {
+      this.lifetime.abort(new Error("antigravity-use-cases: service fiber disposed"));
+    }, "antigravity-use-cases: mirror stream lifetime");
   }
   /**
    * Open the use-case domain, reusing an already-open one when the facility
@@ -2620,7 +2733,7 @@ var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
     this.openedDomain = true;
     return ctx.storageDomain.open(useCaseDomain);
   }
-  async [(_a = Service.init, _list_dec = [Remote("list")], _models_dec = [Remote("models")], _quota_dec = [Remote("quota")], _transport_dec = [Remote("transport")], _permissionPreset_dec = [Remote("permissionPreset")], _setPermissionPreset_dec = [Remote("setPermissionPreset")], _setTransport_dec = [Remote("setTransport")], _mirrors_dec = [Remote("mirrors")], _mirrorsForSession_dec = [Remote("mirrorsForSession")], _mirrorSteps_dec = [Remote("mirrorSteps")], _setQuotaConfig_dec = [Remote("setQuotaConfig")], _create_dec = [Remote("create")], _update_dec = [Remote("update")], _delete_dec = [Remote("delete")], _a)]() {
+  async [(_a = Service.init, _list_dec = [Remote("list")], _models_dec = [Remote("models")], _quota_dec = [Remote("quota")], _transport_dec = [Remote("transport")], _permissionPreset_dec = [Remote("permissionPreset")], _setPermissionPreset_dec = [Remote("setPermissionPreset")], _setTransport_dec = [Remote("setTransport")], _mirrors_dec = [Remote("mirrors")], _mirrorsForSession_dec = [Remote("mirrorsForSession")], _mirrorSteps_dec = [Remote("mirrorSteps")], _mirrorEvents_dec = [Remote({ mode: "stream" })], _setQuotaConfig_dec = [Remote("setQuotaConfig")], _create_dec = [Remote("create")], _update_dec = [Remote("update")], _delete_dec = [Remote("delete")], _a)]() {
     await this.ready;
   }
   async list() {
@@ -2681,6 +2794,9 @@ var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
     const run = await readMirrorRun(this.ctx.get("sessions"), this.ctx.get("sessionQuery"), this.ctx.get("sessionPersistence"), sessionId, this.ctx.logger?.("subagent-antigravity-acp"));
     if (run === void 0) throw notFound(sessionId);
     return run.steps;
+  }
+  async *mirrorEvents(parentSessionId, signal) {
+    yield* mirrorChangeStream(this.mirrorChanges, parentSessionId, AbortSignal.any([signal, this.lifetime.signal]));
   }
   async setQuotaConfig(input) {
     const settings = this.ctx.get("settings");
@@ -2779,6 +2895,7 @@ __decorateElement(_init, 1, "setTransport", _setTransport_dec, AntigravityUseCas
 __decorateElement(_init, 1, "mirrors", _mirrors_dec, AntigravityUseCasesService);
 __decorateElement(_init, 1, "mirrorsForSession", _mirrorsForSession_dec, AntigravityUseCasesService);
 __decorateElement(_init, 1, "mirrorSteps", _mirrorSteps_dec, AntigravityUseCasesService);
+__decorateElement(_init, 1, "mirrorEvents", _mirrorEvents_dec, AntigravityUseCasesService);
 __decorateElement(_init, 1, "setQuotaConfig", _setQuotaConfig_dec, AntigravityUseCasesService);
 __decorateElement(_init, 1, "create", _create_dec, AntigravityUseCasesService);
 __decorateElement(_init, 1, "update", _update_dec, AntigravityUseCasesService);
