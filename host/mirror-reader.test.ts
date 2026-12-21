@@ -16,18 +16,23 @@
  * @module dsh-subagent-antigravity/host/mirror-reader.test
  */
 
-import { describe, it } from 'node:test'
+import { beforeEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { isDeepStrictEqual } from 'node:util'
-import { mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zstdCompress, zstdCompressSync } from 'node:zlib'
 import type { SessionEvent, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
 import type { SessionDataService } from '@deepseek-ai/dsh-session-data'
+import type { SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionMirror, type MirrorEffect } from './mirror.ts'
-import { listMirrorRuns, readMirrorRun, MIRROR_PROVIDER } from './mirror-reader.ts'
+import { clearMirrorRunCache, listMirrorRuns, readMirrorRun, MIRROR_PROVIDER } from './mirror-reader.ts'
+
+// The cold-run cache is module state; every test starts from an empty cache
+// so no case can observe another case's memoized folds.
+beforeEach(() => { clearMirrorRunCache() })
 
 // ---------------------------------------------------------------------------
 // Fakes for the DSH 0.3 session-data construction contract (same shapes as
@@ -655,5 +660,366 @@ describe('mirror-reader regression (C5 zstd, I4 fallback)', () => {
     const runs = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
     assert.equal(runs.length, 1)
     assert.equal(runs[0].sessionId, 'run-single')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Cold-run cache + Pass-3 skip (MEDIUM 3): the side-card wake-up refetches
+// call listMirrorRuns several times per second during a live delegation;
+// cold (immutable) runs must be folded once, and a cleanly completed query
+// corpus pass must not trigger the raw persistence scan.
+// ---------------------------------------------------------------------------
+
+/** Minimal completed mirror event log for fake query-engine records. */
+function coldMirrorEvents(runId: string, prompt: string): SessionEvent[] {
+  return [
+    { type: 'subagent/descriptor', data: { version: 3, mode: 'one-shot', provider: MIRROR_PROVIDER, label: `${runId}-label` } },
+    { type: 'turn/start', data: { turn: 0 } },
+    { type: 'user/message', data: { content: [{ type: 'text', text: prompt }], source: { kind: 'user' } } },
+    { type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } },
+  ] as unknown as SessionEvent[]
+}
+
+/** Fake SessionQueryEngine over in-memory records; counts reads. */
+function fakeQueryEngine(records: Array<{ id: string; header: Record<string, unknown>; events: SessionEvent[]; live?: boolean }>, opts: { rejectRead?: boolean } = {}) {
+  const state = { listSessionsCalls: 0, readSessionCalls: 0 }
+  const engine = {
+    listSessions: async () => {
+      state.listSessionsCalls += 1
+      return records.map(record => ({ header: record.header, live: record.live === true, persisted: true }))
+    },
+    readSession: async (id: SessionId) => {
+      state.readSessionCalls += 1
+      if (opts.rejectRead === true) throw new Error('engine rejects this session')
+      const record = records.find(candidate => candidate.id === String(id))
+      if (record === undefined) throw new Error(`unknown session ${String(id)}`)
+      return { session: record.header, events: record.events }
+    },
+  }
+  return { engine: engine as unknown as SessionQueryEngine, state }
+}
+
+describe('mirror-reader cold cache (MEDIUM 3)', () => {
+  it('memoizes a cold run: the artifact is not re-read after the first fold', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mirror-cache-'))
+    const path = join(dir, 'run-cache.jsonl')
+    await writeFile(path, mirrorLogLines({ runId: 'run-cache', parent: 'parent-1', prompt: 'cached prompt' }).join('\n') + '\n')
+
+    const store = new FakeSessionStore()
+    const persistence = fakePersistence([{
+      header: { id: 'run-cache', origin: 'subagent', parentSession: 'parent-1', createdAt: 11000 },
+      location: { kind: 'jsonl', path },
+    }])
+
+    const first = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
+    assert.equal(first.length, 1)
+    assert.equal(first[0].steps.find(step => step.kind === 'prompt')?.text, 'cached prompt')
+
+    // Destroy the artifact: a re-read could no longer produce the run. A
+    // still-identical result proves the fold came from the cache.
+    await rm(path)
+    const second = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
+    assert.equal(second.length, 1, 'the cached cold run must survive artifact deletion')
+    assert.equal(second[0].sessionId, 'run-cache')
+    assert.equal(second[0].steps.find(step => step.kind === 'prompt')?.text, 'cached prompt')
+  })
+
+  it('readMirrorRun serves a cold run from the cache after the artifact is gone', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mirror-cache-read-'))
+    const path = join(dir, 'run-cache-read.jsonl')
+    await writeFile(path, mirrorLogLines({ runId: 'run-cache-read', parent: 'parent-1', prompt: 'read cache' }).join('\n') + '\n')
+
+    const store = new FakeSessionStore()
+    const persistence = fakePersistence([{
+      header: { id: 'run-cache-read', origin: 'subagent', parentSession: 'parent-1', createdAt: 11500 },
+      location: { kind: 'jsonl', path },
+    }])
+
+    const first = await readMirrorRun(store as unknown as SessionStore, undefined, persistence, 'run-cache-read', fakeLogger)
+    assert.ok(first)
+    assert.equal(first.label, undefined) // no label in mirrorLogLines default
+    await rm(path)
+    const second = await readMirrorRun(store as unknown as SessionStore, undefined, persistence, 'run-cache-read', fakeLogger)
+    assert.ok(second, 'the cached cold run must survive artifact deletion')
+    assert.equal(second.sessionId, 'run-cache-read')
+    // Unknown ids stay uncached: a second miss must not invent anything.
+    assert.equal(await readMirrorRun(store as unknown as SessionStore, undefined, persistence, 'never-seen', fakeLogger), undefined)
+  })
+
+  it('never caches live runs: a live session re-folds fresh after each change', async () => {
+    const store = await buildRun('run-live-cache', { prompt: 'first prompt' })
+    const first = await listMirrorRuns(store as unknown as SessionStore, undefined, undefined, fakeLogger)
+    assert.equal(first.length, 1)
+    const before = first[0].steps.length
+
+    // Append a tool call + result to the LIVE session: the next fold must
+    // include them (a cached live run would return the stale fold).
+    const session = store.get('run-live-cache' as unknown as SessionId)
+    assert.ok(session)
+    session.append('tool/call', { turn: 1, step: 1, callId: 'tc-live', name: 'late_tool', arguments: '{}' })
+    session.append('tool/result', { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'late result' }], isError: false } })
+
+    const second = await listMirrorRuns(store as unknown as SessionStore, undefined, undefined, fakeLogger)
+    assert.equal(second.length, 1)
+    assert.ok(second[0].steps.length > before, 'live runs must re-fold fresh, never serve a stale cache entry')
+    assert.ok(second[0].steps.some(step => step.kind === 'tool' && step.name === 'late_tool'))
+  })
+
+  it('a cleanly completed query corpus pass skips the raw persistence scan', async () => {
+    const { engine, state } = fakeQueryEngine([
+      { id: 'run-q', header: { id: 'run-q', origin: 'subagent', parentSession: 'parent-1', createdAt: 12000 }, events: coldMirrorEvents('run-q', 'q prompt') },
+    ])
+    let persistenceLists = 0
+    const persistence = {
+      list: async () => { persistenceLists += 1; return [] },
+      stat: async () => undefined,
+    } as never
+
+    const store = new FakeSessionStore()
+    const runs = await listMirrorRuns(store as unknown as SessionStore, engine, persistence as never, fakeLogger)
+    assert.equal(runs.length, 1)
+    assert.equal(runs[0].sessionId, 'run-q')
+    assert.equal(state.readSessionCalls, 1)
+    assert.equal(persistenceLists, 0, 'a clean corpus pass must not list raw persistence')
+
+    // Second call: the cold record is cached — no corpus read, no scan.
+    const again = await listMirrorRuns(store as unknown as SessionStore, engine, persistence as never, fakeLogger)
+    assert.equal(again.length, 1)
+    assert.equal(state.readSessionCalls, 1, 'the cached cold record must not be re-read from the corpus')
+    assert.equal(persistenceLists, 0)
+  })
+
+  it('a query-engine rejection runs the raw persistence fallback scan', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mirror-cache-reject-'))
+    const path = join(dir, 'run-reject.jsonl')
+    await writeFile(path, mirrorLogLines({ runId: 'run-reject', parent: 'parent-1', prompt: 'rejected by engine' }).join('\n') + '\n')
+
+    const { engine } = fakeQueryEngine(
+      [{ id: 'run-reject', header: { id: 'run-reject', origin: 'subagent', parentSession: 'parent-1', createdAt: 12500 }, events: coldMirrorEvents('run-reject', 'x') }],
+      { rejectRead: true },
+    )
+    let persistenceLists = 0
+    const persistence = {
+      list: async () => {
+        persistenceLists += 1
+        return [{ header: { id: 'run-reject', origin: 'subagent', parentSession: 'parent-1', createdAt: 12500 }, location: { kind: 'jsonl', path } }]
+      },
+      stat: async () => undefined,
+    } as never
+
+    const store = new FakeSessionStore()
+    const runs = await listMirrorRuns(store as unknown as SessionStore, engine, persistence as never, fakeLogger)
+    // The engine rejected the record; the raw fallback must have decoded it.
+    assert.equal(runs.length, 1)
+    assert.equal(runs[0].sessionId, 'run-reject')
+    assert.ok(persistenceLists >= 1, 'a rejected record must re-enable the raw persistence scan')
+
+    // Second call: the corpus-pass cache hit precedes the engine read, so
+    // the rejection never happens again — the pass stays clean, Pass 3 is
+    // skipped, and the run is served straight from the cache.
+    const again = await listMirrorRuns(store as unknown as SessionStore, engine, persistence as never, fakeLogger)
+    assert.equal(again.length, 1)
+    assert.equal(again[0].sessionId, 'run-reject')
+    assert.equal(persistenceLists, 1, 'the cached run must not trigger a new raw scan')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Cold-cache poisoning guards (MEDIUM 1) + LRU cap (MEDIUM 2).
+//
+// The guard invariants: a fold enters the cache only when the live store is
+// composed, the run is NOT live in the store at cache time (re-checked after
+// every artifact await), and the fold is terminal (not 'running'). The cache
+// is LRU-capped so historical runs across all sessions cannot grow the heap
+// without bound.
+// ---------------------------------------------------------------------------
+
+describe('mirror-reader cold-cache guards (MEDIUM 1)', () => {
+  it('never caches a running (incomplete) cold run', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mirror-guard-run-'))
+    const path = join(dir, 'run-running.jsonl')
+    // An artifact WITHOUT turn/end: the run is in progress, or this is the
+    // detach-before-drain teardown window where the trailing events have not
+    // been written yet.
+    const lines = mirrorLogLines({ runId: 'run-running', parent: 'parent-1', prompt: 'still going' })
+      .filter((line) => !line.includes('"turn/end"'))
+    await writeFile(path, lines.join('\n') + '\n')
+
+    const store = new FakeSessionStore()
+    const persistence = fakePersistence([{
+      header: { id: 'run-running', origin: 'subagent', parentSession: 'parent-1', createdAt: 13000 },
+      location: { kind: 'jsonl', path },
+    }])
+
+    const first = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
+    assert.equal(first.length, 1)
+    assert.equal(first[0].status, 'running')
+
+    // The artifact is gone: had the 'running' fold been cached, the second
+    // list would still return it. It must not be — the artifact can still
+    // gain its turn/end events, and a cached fold would freeze the view.
+    await rm(path)
+    const second = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
+    assert.equal(second.length, 0, 'a running fold must never be cached')
+  })
+
+  it('folds a corpus-live record missed by the store snapshot fresh, and seen for Pass 3', async () => {
+    // The live run is in the store, but Pass 1's list() snapshot misses it
+    // (it entered between the two passes) while the corpus lists it as live.
+    const liveStore = await buildRun('run-race', { prompt: 'live prompt' })
+    const session = liveStore.get('run-race' as unknown as SessionId)
+    assert.ok(session)
+    const wrapperStore = {
+      list: () => [],
+      get: (id: SessionId) => (String(id) === 'run-race' ? session : undefined),
+    } as unknown as SessionStore
+
+    // The engine rejects the second record (forcing Pass 3 to run), and the
+    // Pass-3 snapshot carries a DIFFERENT artifact for run-race: if the
+    // Pass-2 seen gap let Pass 3 read it, the disk fold would surface (and
+    // the partial view would be cached).
+    const { engine } = fakeQueryEngine([
+      { id: 'run-race', header: { id: 'run-race', origin: 'subagent', parentSession: PARENT, createdAt: 13500 }, events: [], live: true },
+      { id: 'run-reject2', header: { id: 'run-reject2', origin: 'subagent', parentSession: PARENT, createdAt: 13600 }, events: [] },
+    ], { rejectRead: true })
+
+    const dir = await mkdtemp(join(tmpdir(), 'mirror-guard-live-'))
+    const path = join(dir, 'run-race.jsonl')
+    await writeFile(path, mirrorLogLines({ runId: 'run-race', parent: 'parent-session', prompt: 'disk prompt' }).join('\n') + '\n')
+    const persistence = fakePersistence([{
+      header: { id: 'run-race', origin: 'subagent', parentSession: PARENT, createdAt: 13500 },
+      location: { kind: 'jsonl', path },
+    }])
+
+    const runs = await listMirrorRuns(wrapperStore, engine, persistence as never, fakeLogger)
+    const raceRuns = runs.filter(run => run.sessionId === 'run-race')
+    assert.equal(raceRuns.length, 1, 'exactly one run-race entry (the fresh live fold)')
+    assert.equal(
+      raceRuns[0].steps.find(step => step.kind === 'prompt')?.text,
+      'live prompt',
+      'the live session fold wins; Pass 3 must never read the disk artifact',
+    )
+  })
+
+  it('never caches a Pass-3 cold read whose session is live in the store', async () => {
+    const liveStore = await buildRun('run-guard-live', { prompt: 'live prompt' })
+    const session = liveStore.get('run-guard-live' as unknown as SessionId)
+    assert.ok(session)
+    // Pass 1 misses the session (list-snapshot race), but it IS in the store
+    // when Pass 3 reaches it: the cacheColdRun liveness re-check must refuse.
+    const wrapperStore = {
+      list: () => [],
+      get: (id: SessionId) => (String(id) === 'run-guard-live' ? session : undefined),
+    } as unknown as SessionStore
+
+    const dir = await mkdtemp(join(tmpdir(), 'mirror-guard-p3-'))
+    const path = join(dir, 'run-guard-live.jsonl')
+    await writeFile(path, mirrorLogLines({ runId: 'run-guard-live', parent: 'parent-session', prompt: 'disk prompt' }).join('\n') + '\n')
+    const persistence = fakePersistence([{
+      header: { id: 'run-guard-live', origin: 'subagent', parentSession: PARENT, createdAt: 13700 },
+      location: { kind: 'jsonl', path },
+    }])
+
+    // The cold read itself is still SERVED (the push precedes the guard)…
+    const first = await listMirrorRuns(wrapperStore, undefined, persistence, fakeLogger)
+    assert.equal(first.length, 1)
+    assert.equal(first[0].steps.find(step => step.kind === 'prompt')?.text, 'disk prompt')
+
+    // …but it was never MEMOIZED: with the session detached and the artifact
+    // gone, a later list must come up empty (a cached fold would survive).
+    const detachedStore = { list: () => [], get: () => undefined } as unknown as SessionStore
+    await rm(path)
+    const second = await listMirrorRuns(detachedStore, undefined, persistence, fakeLogger)
+    assert.equal(second.length, 0, 'the live-at-read-time run was never cached')
+  })
+
+  it('caches nothing when no live store is composed (liveness cannot be re-checked)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mirror-guard-nostore-'))
+    const path = join(dir, 'run-nostore.jsonl')
+    await writeFile(path, mirrorLogLines({ runId: 'run-nostore', parent: 'parent-1', prompt: 'no store' }).join('\n') + '\n')
+    const persistence = fakePersistence([{
+      header: { id: 'run-nostore', origin: 'subagent', parentSession: 'parent-1', createdAt: 13800 },
+      location: { kind: 'jsonl', path },
+    }])
+
+    const first = await listMirrorRuns(undefined, undefined, persistence, fakeLogger)
+    assert.equal(first.length, 1, 'the run is still listed')
+    await rm(path)
+    const second = await listMirrorRuns(undefined, undefined, persistence, fakeLogger)
+    assert.equal(second.length, 0, 'without a store to re-check liveness, nothing is cached')
+  })
+})
+
+describe('mirror-reader cold-cache LRU (MEDIUM 2)', () => {
+  it('caps the cache at 256 entries, evicting the least-recently-used runs', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mirror-lru-'))
+    const count = 300
+    const snapshots: Array<{ header: Record<string, unknown>; location: { kind: string; path: string } }> = []
+    for (let i = 0; i < count; i++) {
+      const path = join(dir, `run-lru-${String(i)}.jsonl`)
+      await writeFile(path, mirrorLogLines({ runId: `run-lru-${String(i)}`, parent: 'parent-lru', prompt: `p${String(i)}` }).join('\n') + '\n')
+      snapshots.push({
+        header: { id: `run-lru-${String(i)}`, origin: 'subagent', parentSession: 'parent-lru', createdAt: 20000 + i },
+        location: { kind: 'jsonl', path },
+      })
+    }
+    const store = new FakeSessionStore()
+    const persistence = fakePersistence(snapshots)
+
+    const first = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
+    assert.equal(first.length, count, 'every cold run is listed on the first pass')
+
+    // 300 inserts into a 256-entry cache: the last 44 inserts each evicted
+    // one entry, so ids 0..43 are gone and ids 44..299 remain. Delete every
+    // artifact: only the cached runs survive the second list.
+    for (let i = 0; i < count; i++) await rm(join(dir, `run-lru-${String(i)}.jsonl`))
+    const second = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
+    assert.equal(second.length, 256, 'the cache is capped at MAX_COLD_CACHE_ENTRIES')
+    assert.ok(second.some(run => run.sessionId === 'run-lru-299'), 'the newest run is cached')
+    assert.ok(second.some(run => run.sessionId === 'run-lru-44'), 'the 256th-newest run is cached')
+    assert.ok(!second.some(run => run.sessionId === 'run-lru-43'), 'the oldest runs were evicted')
+  })
+
+  it('refreshes recency on a cache hit so eviction claims the true LRU', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mirror-lru-rec-'))
+    // 260 runs, each with a DISTINCT parent so a filtered list touches
+    // exactly one record (hits and misses on demand).
+    const count = 260
+    const snapshots: Array<{ header: Record<string, unknown>; location: { kind: string; path: string } }> = []
+    for (let i = 0; i < count; i++) {
+      const parent = `parent-lru-rec-${String(i)}`
+      const path = join(dir, `run-lru-rec-${String(i)}.jsonl`)
+      await writeFile(path, mirrorLogLines({ runId: `run-lru-rec-${String(i)}`, parent, prompt: `p${String(i)}` }).join('\n') + '\n')
+      snapshots.push({
+        header: { id: `run-lru-rec-${String(i)}`, origin: 'subagent', parentSession: parent, createdAt: 30000 + i },
+        location: { kind: 'jsonl', path },
+      })
+    }
+    const store = new FakeSessionStore()
+    const persistence = fakePersistence(snapshots)
+
+    // Fill the cache: 260 inserts, cap 256 → ids 0..3 evicted, order 4..259
+    // (4 is the LRU end).
+    const first = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger)
+    assert.equal(first.length, count)
+
+    // Touch record 4 (a hit): the refresh moves it to the MRU end, so the
+    // LRU end becomes 5.
+    const touched = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger, 'parent-lru-rec-4')
+    assert.equal(touched.length, 1)
+
+    // Insert record 0 (a miss — evicted above): at cap, the insert evicts the
+    // LRU end. With the refresh above that is id 5; without the refresh it
+    // would be id 4.
+    const inserted = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger, 'parent-lru-rec-0')
+    assert.equal(inserted.length, 1)
+
+    // Delete the artifacts for ids 4 and 5 and probe both:
+    await rm(join(dir, 'run-lru-rec-4.jsonl'))
+    await rm(join(dir, 'run-lru-rec-5.jsonl'))
+    const probe5 = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger, 'parent-lru-rec-5')
+    assert.equal(probe5.length, 0, 'id 5 was the LRU end and was evicted by the insert')
+    const probe4 = await listMirrorRuns(store as unknown as SessionStore, undefined, persistence, fakeLogger, 'parent-lru-rec-4')
+    assert.equal(probe4.length, 1, 'id 4 survived: the cache hit refreshed its recency')
   })
 })

@@ -661,7 +661,8 @@ function apply(ctx) {
     const scheduleRetry = () => {
       if (disposed || retryTimer !== void 0) return;
       attempt += 1;
-      const delay = Math.min(500 * 2 ** (attempt - 1), 15e3);
+      const base = Math.min(500 * 2 ** (attempt - 1), 15e3);
+      const delay = Math.round(base * (0.8 + Math.random() * 0.4));
       retryTimer = window.setTimeout(() => {
         retryTimer = void 0;
         void open();
@@ -1447,6 +1448,7 @@ function DelegationSection(props) {
   const genRef = import_react.default.useRef(0);
   const inFlightRef = import_react.default.useRef(false);
   const dirtyRef = import_react.default.useRef(false);
+  const mountedRef = import_react.default.useRef(true);
   const runRefresh = import_react.default.useCallback(async (targetSessionId, gen) => {
     if (targetSessionId === "") {
       if (gen === genRef.current) setState({ status: "ready", runs: [] });
@@ -1462,6 +1464,7 @@ function DelegationSection(props) {
       let generation = gen;
       for (; ; ) {
         const result = await api.mirrorsForSession(session);
+        if (!mountedRef.current) return;
         if (generation === genRef.current) {
           if (result.ok) {
             setState({ status: "ready", runs: result.value });
@@ -1469,7 +1472,7 @@ function DelegationSection(props) {
             setState((prev) => prev.status === "ready" ? { ...prev, error: result.error } : { status: "error", runs: [], error: result.error });
           }
         }
-        if (!dirtyRef.current) return;
+        if (!dirtyRef.current || !mountedRef.current) return;
         dirtyRef.current = false;
         session = sessionIdRef.current;
         generation = genRef.current;
@@ -1485,29 +1488,52 @@ function DelegationSection(props) {
   import_react.default.useEffect(() => {
     sessionIdRef.current = sessionId;
     genRef.current += 1;
+    setState(sessionId === "" ? { status: "ready", runs: [] } : { status: "loading", runs: [] });
+    setExpandedId(null);
+    setExpandedSteps(/* @__PURE__ */ new Set());
     return () => {
       genRef.current += 1;
+      dirtyRef.current = false;
     };
   }, [sessionId]);
   import_react.default.useEffect(() => {
-    void runRefresh(sessionId, genRef.current);
-  }, [runRefresh, sessionId]);
-  import_react.default.useEffect(() => {
-    if (!sessionId) return;
-    let timer;
-    const schedule = () => {
-      if (timer !== void 0) return;
-      timer = window.setTimeout(() => {
-        timer = void 0;
-        void runRefresh(sessionIdRef.current, genRef.current);
-      }, 250);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      dirtyRef.current = false;
     };
-    const stop = api.watchMirrors(sessionId, { onReady: schedule, onChanged: schedule });
-    const poll = window.setInterval(() => void runRefresh(sessionIdRef.current, genRef.current), 3e4);
+  }, []);
+  import_react.default.useEffect(() => {
+    if (!sessionId) {
+      return;
+    }
+    let debounce;
+    let readyFired = false;
+    const fetchNow = () => {
+      void runRefresh(sessionIdRef.current, genRef.current);
+    };
+    const stop = api.watchMirrors(sessionId, {
+      onReady: () => {
+        readyFired = true;
+        fetchNow();
+      },
+      onChanged: () => {
+        if (debounce !== void 0) return;
+        debounce = window.setTimeout(() => {
+          debounce = void 0;
+          fetchNow();
+        }, 250);
+      }
+    });
+    const fallback = window.setTimeout(() => {
+      if (!readyFired) fetchNow();
+    }, 2e3);
+    const poll = window.setInterval(fetchNow, 3e4);
     return () => {
       stop();
+      window.clearTimeout(fallback);
       window.clearInterval(poll);
-      if (timer !== void 0) window.clearTimeout(timer);
+      if (debounce !== void 0) window.clearTimeout(debounce);
     };
   }, [api, sessionId, runRefresh]);
   const stepLabel = (kind) => {

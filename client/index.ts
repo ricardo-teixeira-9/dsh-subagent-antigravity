@@ -670,7 +670,10 @@ export function apply(ctx: ClientContext): void {
     const scheduleRetry = (): void => {
       if (disposed || retryTimer !== undefined) return
       attempt += 1
-      const delay = Math.min(500 * 2 ** (attempt - 1), 15_000)
+      const base = Math.min(500 * 2 ** (attempt - 1), 15_000)
+      // ±20% jitter: tabs that lost the same host restart should not
+      // reconnect in lockstep.
+      const delay = Math.round(base * (0.8 + Math.random() * 0.4))
       retryTimer = window.setTimeout(() => {
         retryTimer = undefined
         void open()
@@ -1438,6 +1441,9 @@ function DelegationSection(props: Record<string, unknown>) {
   const genRef = React.useRef(0)
   const inFlightRef = React.useRef(false)
   const dirtyRef = React.useRef(false)
+  /** False once the section unmounts: an in-flight fetch must then neither
+   *  setState nor hand over to a trailing re-fetch. */
+  const mountedRef = React.useRef(true)
 
   const runRefresh = React.useCallback(async (targetSessionId: string, gen: number): Promise<void> => {
     if (targetSessionId === '') {
@@ -1458,6 +1464,9 @@ function DelegationSection(props: Record<string, unknown>) {
       let generation = gen
       for (;;) {
         const result = await api.mirrorsForSession(session)
+        // Unmounted mid-flight: drop the response — never setState on an
+        // unmounted section, never hand over to a trailing re-fetch.
+        if (!mountedRef.current) return
         // Apply only a response of the CURRENT generation; a stale one is
         // dropped (the dirty hand-over below still honours pending wakes).
         if (generation === genRef.current) {
@@ -1474,8 +1483,9 @@ function DelegationSection(props: Record<string, unknown>) {
           }
         }
         // Trailing coalesce: wakes that landed during this fetch earn one
-        // more fetch, at the CURRENT session/generation.
-        if (!dirtyRef.current) return
+        // more fetch, at the CURRENT session/generation — but only while
+        // still mounted.
+        if (!dirtyRef.current || !mountedRef.current) return
         dirtyRef.current = false
         session = sessionIdRef.current
         generation = genRef.current
@@ -1489,46 +1499,81 @@ function DelegationSection(props: Record<string, unknown>) {
     }
   }, [api])
 
-  // Per-session generation guard: bumped on session change AND unmount, so
-  // in-flight responses of the old session (or of an unmounted section) are
-  // dropped. React runs every effect cleanup before any new setup, and this
-  // effect is declared first, so sessionIdRef/generation are current when the
-  // initial fetch below captures them.
+  // Per-session guard: bumped on session change AND unmount, so in-flight
+  // responses of the old session (or of an unmounted section) are dropped.
+  // React runs every effect cleanup before any new setup, and this effect is
+  // declared first, so sessionIdRef/generation are current when the stream
+  // effect below fires.
   React.useEffect(() => {
     sessionIdRef.current = sessionId
     genRef.current += 1
-    return () => { genRef.current += 1 }
+    // Session switch (or mount): the rendered list belongs to the NEW
+    // session, so reset to a clean slate — showing the previous session's
+    // runs (or its pinned non-destructive error state) under the new session
+    // would be a bleed. Same-session refetches (ready/changed/30s) never
+    // re-run this effect, so the non-destructive error path there is kept.
+    setState(sessionId === '' ? { status: 'ready', runs: [] } : { status: 'loading', runs: [] })
+    setExpandedId(null)
+    setExpandedSteps(new Set())
+    return () => {
+      genRef.current += 1
+      // A wake that landed for the OLD session must not carry over as a
+      // dirty hand-over into the fresh session's first fetch.
+      dirtyRef.current = false
+    }
   }, [sessionId])
 
-  // Initial fetch on mount (and whenever the watched session changes).
-  React.useEffect(() => { void runRefresh(sessionId, genRef.current) }, [runRefresh, sessionId])
-
-  // Live push — the primary update path. The host streams a wake per
-  // coalesced batch of mirror changes (new run, appended step, terminal
-  // state) over the gateway's Remote stream mux; refetch the folded list,
-  // coalescing bursts into one fetch per 250 ms window. The 'ready' wake
-  // refetches once per stream generation, closing the mount→subscribe race.
-  // A lost generation retries on the watchMirrors side (exponential backoff).
+  // Mount guard: an unmounted section stops any trailing re-fetch and any
+  // setState from a fetch that was in flight when it went away.
   React.useEffect(() => {
-    if (!sessionId) return
-    let timer: number | undefined
-    const schedule = (): void => {
-      if (timer !== undefined) return
-      timer = window.setTimeout(() => {
-        timer = undefined
-        void runRefresh(sessionIdRef.current, genRef.current)
-      }, 250)
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      dirtyRef.current = false
     }
-    const stop = api.watchMirrors(sessionId, { onReady: schedule, onChanged: schedule })
+  }, [])
+
+  // Live push — the primary update path AND the only initial fetch. The host
+  // streams a wake per coalesced batch of mirror changes (new run, appended
+  // step, terminal state) over the gateway's Remote stream mux. The 'ready'
+  // wake arrives once the host's bus subscription is live (the generator
+  // subscribes BEFORE yielding ready), so the fetch it triggers reads a
+  // consistent point and cannot miss a pre-subscription change — a separate
+  // mount fetch would be redundant (it double-fetched every session view).
+  // 'changed' wakes refetch, coalesced into one fetch per 250 ms window. A
+  // lost generation retries on the watchMirrors side (exponential backoff
+  // with jitter).
+  React.useEffect(() => {
+    if (!sessionId) {
+      // Nothing watched: nothing to fetch or stream (the per-session effect
+      // above already reset the state to ready/empty).
+      return
+    }
+    let debounce: number | undefined
+    let readyFired = false
+    const fetchNow = (): void => { void runRefresh(sessionIdRef.current, genRef.current) }
+    const stop = api.watchMirrors(sessionId, {
+      onReady: () => { readyFired = true; fetchNow() },
+      onChanged: () => {
+        if (debounce !== undefined) return
+        debounce = window.setTimeout(() => { debounce = undefined; fetchNow() }, 250)
+      },
+    })
+    // Fallback for a generation whose stream never delivers 'ready' (passive
+    // peer, mount-time race): one direct fetch so the section is not stuck on
+    // 'loading'. The retry ladder keeps trying, and the poll keeps the data
+    // fresh meanwhile.
+    const fallback = window.setTimeout(() => { if (!readyFired) fetchNow() }, 2_000)
     // Slow safety net (push is primary): covers a stream generation lost
     // without its retry landing, and keeps relative timestamps fresh between
     // changes. It lives inside this effect so it never runs for an empty
     // session.
-    const poll = window.setInterval(() => void runRefresh(sessionIdRef.current, genRef.current), 30_000)
+    const poll = window.setInterval(fetchNow, 30_000)
     return () => {
       stop()
+      window.clearTimeout(fallback)
       window.clearInterval(poll)
-      if (timer !== undefined) window.clearTimeout(timer)
+      if (debounce !== undefined) window.clearTimeout(debounce)
     }
   }, [api, sessionId, runRefresh])
 

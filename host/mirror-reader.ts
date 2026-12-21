@@ -56,6 +56,89 @@ export interface MirrorRun {
 }
 
 /**
+ * Hard cap on memoized cold runs. Answer steps are untruncated (up to
+ * MAX_MIRROR_CHARS of text per run) and `@Remote('mirrors')` folds every
+ * historical cold run across ALL sessions — an unbounded Map would grow the
+ * heap monotonically with delegation history. Map iteration order is
+ * insertion order, so the first key is the least-recently-used.
+ */
+const MAX_COLD_CACHE_ENTRIES = 256
+
+/**
+ * Cache of folded COLD mirror runs, keyed by session id (LRU, capped at
+ * {@link MAX_COLD_CACHE_ENTRIES}).
+ *
+ * A cold run (one not in the live session store) is immutable: its
+ * persistence handle closed at run end and nothing appends to a session that
+ * is not live, so re-reading and decompressing the same artifact always
+ * produces the same fold. The side-card wake-up refetches call
+ * `listMirrorRuns` several times per second during a live delegation; without
+ * this cache every refetch re-read and re-decompressed every historical run
+ * of the parent session from disk.
+ *
+ * Only successful folds pass the {@link cacheColdRun} guard and are cached;
+ * the guard re-checks AFTER every artifact read that the run is still cold
+ * (not live in the store) and terminal (not 'running'), which closes every
+ * poisoning path: a run that opens mid-read, a query-engine read that
+ * preferred a live session without flagging it, and the plugin-reload
+ * teardown window where `detach()` runs before the write handle's `close()`
+ * drains the remaining events (the fold of that window is an incomplete
+ * 'running' log, and this module-level Map outlives plugin reloads).
+ * LIVE runs are never cached and never read from the cache — they are always
+ * re-folded fresh from the in-memory session.
+ */
+const coldMirrorRunCache = new Map<string, MirrorRun>()
+
+/** LRU read: a hit refreshes recency (delete + re-insert moves the key to
+ *  the most-recently-used end, so eviction claims the truly oldest runs). */
+function cacheGet(sessionId: string): MirrorRun | undefined {
+  const run = coldMirrorRunCache.get(sessionId)
+  if (run === undefined) return undefined
+  coldMirrorRunCache.delete(sessionId)
+  coldMirrorRunCache.set(sessionId, run)
+  return run
+}
+
+/** LRU write: evict the least-recently-used key when at cap, then insert as
+ *  most-recently-used (delete first so re-inserting an existing key also
+ *  refreshes its recency). */
+function cacheSet(sessionId: string, run: MirrorRun): void {
+  coldMirrorRunCache.delete(sessionId)
+  if (coldMirrorRunCache.size >= MAX_COLD_CACHE_ENTRIES) {
+    const oldest = coldMirrorRunCache.keys().next()
+    if (oldest.done !== true) coldMirrorRunCache.delete(oldest.value)
+  }
+  coldMirrorRunCache.set(sessionId, run)
+}
+
+/**
+ * Cache a cold fold ONLY when memoizing it is safe — every call site runs
+ * this AFTER its artifact read (the awaits in between are exactly where a
+ * run can open, a live session can be preferred by the query engine, or a
+ * teardown drain can be mid-flight):
+ * - no live store composed: liveness cannot be re-checked, so cache nothing
+ *   (the run stays re-read until the store is composed);
+ * - the run is LIVE in the store right now: its log is still growing (or a
+ *   query-engine read silently preferred it) — never cache;
+ * - the fold is 'running': either the run is in progress, or this is the
+ *   detach-before-drain teardown window where the artifact still lacks its
+ *   `turn/end` events — a cached fold would freeze the incomplete view
+ *   forever, while the uncached fold is re-read once the drain completes.
+ */
+function cacheColdRun(sessions: SessionStore | undefined, run: MirrorRun): void {
+  if (sessions === undefined) return
+  if (run.status === 'running') return
+  if (sessions.get(run.sessionId as SessionId) !== undefined) return
+  cacheSet(run.sessionId, run)
+}
+
+/** Drop every cached cold mirror run. Test hygiene only: production processes
+ *  never need to invalidate (cold artifacts are immutable). */
+export function clearMirrorRunCache(): void {
+  coldMirrorRunCache.clear()
+}
+
+/**
  * Zstd magic bytes: 0x28 0xB5 0x2F 0xFD (little-endian frame descriptor).
  * The session persistence layer writes `.jsonl.zstd` artifacts with this
  * signature; plaintext `.jsonl` artifacts have no such prefix.
@@ -240,6 +323,12 @@ async function readColdEvents(
  * @param parentSessionId - when set, only mirrors delegated from this parent
  *   session are returned; the header check happens before any disk read, so
  *   unrelated subagent logs are never decompressed.
+ *
+ * Cold runs are memoized in {@link coldMirrorRunCache} (immutable artifacts),
+ * and the raw persistence scan is skipped when the session-query corpus
+ * listed and processed every record without a rejection — the corpus is built
+ * from the same persistence artifacts, so a clean corpus pass covers exactly
+ * what the raw scan would have found.
  */
 export async function listMirrorRuns(
   sessions: SessionStore | undefined,
@@ -293,31 +382,71 @@ export async function listMirrorRuns(
   // 2. Cold/persisted sessions via the sessionQuery corpus (preferred path).
   //    The corpus is live-preferred and format-validated; listSessions gives
   //    cloned headers, readSession replays the full log for non-live ids.
+  //    `queryClean` tracks whether this pass listed AND processed every record
+  //    without a rejection; only then may Pass 3 be skipped.
+  let queryClean = false
   if (query !== undefined) {
     try {
       const records = await query.listSessions()
+      queryClean = true
       for (const record of records) {
         const header = record.header
         if (seen.has(header.id)) continue
         if (header.origin !== 'subagent' || header.parentSession === undefined) continue
         if (parentSessionId !== undefined && header.parentSession !== parentSessionId) continue
+        if (record.live) {
+          // A corpus-live record that Pass 1's store snapshot missed (the
+          // session entered between the two passes — Pass 1 ran `sessions.list()`
+          // before `listSessions()`). Mark it seen so a later Pass 3 can never
+          // read its in-progress artifact from disk and cache it, and — when
+          // it is in the store now — fold it fresh from the live session.
+          // Never from, and never into, the cold cache: a live run's log is
+          // still growing.
+          seen.add(header.id)
+          const live = sessions?.get(header.id as SessionId)
+          if (live !== undefined) {
+            try {
+              const run = foldMirror(live.header as SessionHeader, live.snapshotEvents())
+              if (run !== undefined) runs.push(run)
+            } catch (error) {
+              logger?.warn(
+                `subagent-antigravity-acp: mirror read failed for ${String(header.id)}: ${error instanceof Error ? error.message : String(error)}`,
+              )
+            }
+          }
+          continue
+        }
+        // Cold runs are immutable: reuse an earlier fold instead of re-reading
+        // and re-decompressing the artifact. The header filters above already
+        // ran (headers come free from the corpus listing), and the cache is
+        // keyed by the same id a fold would produce.
+        const cached = cacheGet(header.id)
+        if (cached !== undefined) {
+          runs.push(cached)
+          seen.add(header.id)
+          continue
+        }
         try {
-          // Live records are already covered by the in-memory pass above; only
-          // cold ids need a corpus read.
-          const events = record.live
-            ? undefined
-            : (await query.readSession(header.id)).events
+          const events = (await query.readSession(header.id)).events
           if (events === undefined) continue
           const run = foldMirror(header, events)
-          if (run !== undefined) { runs.push(run) }
+          if (run !== undefined) {
+            runs.push(run)
+            // Guarded: re-checks liveness AFTER the await (the engine read may
+            // have preferred a live session, or the run may have opened
+            // mid-read) and refuses 'running' folds.
+            cacheColdRun(sessions, run)
+          }
           // Mark as seen regardless of fold result: Pass 3 must not
           // re-decompress this session.
           seen.add(header.id)
         } catch (error) {
           // The query engine rejects this session (e.g. format validation
-          // failure on an artifact written by an older plugin version). Fall
-          // back to the raw persistence reader, which is lenient and uses the
-          // multi-frame zstd decoder.
+          // failure on an artifact written by an older plugin version). The
+          // corpus pass is no longer clean (Pass 3 must still run for the
+          // sessions this engine could not process), and the raw persistence
+          // reader — lenient, multi-frame zstd decoder — handles it below.
+          queryClean = false
           let fellBack = false
           const snapshots = await loadFallbackSnapshots()
           if (snapshots !== undefined) {
@@ -327,7 +456,13 @@ export async function listMirrorRuns(
                 const events = await readColdEvents(snap.location as { kind: string; path?: string } | undefined, String(header.id), logger)
                 if (events !== undefined) {
                   const run = foldMirror(header, events)
-                  if (run !== undefined) { runs.push(run); fellBack = true }
+                  if (run !== undefined) {
+                    runs.push(run)
+                    // Guarded: the run may have opened mid-read, or this is
+                    // the detach-before-drain teardown window.
+                    cacheColdRun(sessions, run)
+                    fellBack = true
+                  }
                 }
                 // Mark as seen: the fallback already inspected this session.
                 seen.add(header.id)
@@ -342,16 +477,21 @@ export async function listMirrorRuns(
         }
       }
     } catch (error) {
+      // listSessions() itself failed: the corpus pass covered nothing.
+      queryClean = false
       logger?.warn(
         `subagent-antigravity-acp: sessionQuery cold scan failed: ${error instanceof Error ? error.message : String(error)}`,
       )
     }
   }
 
-  // 3. Raw persistence fallback (when the query engine is absent OR rejected
-  //    sessions that the raw reader can still decode leniently). Reuses the
-  //    snapshot list loaded in Pass 2 when available.
-  if (persistence !== undefined) {
+  // 3. Raw persistence fallback. Runs when the query engine is absent OR the
+  //    corpus pass did not complete cleanly (listSessions failed, or at least
+  //    one record was rejected). A clean corpus pass already inspected every
+  //    cold session — the corpus is built from the same persistence artifacts
+  //    — so rescanning raw persistence on every wake-up refetch was pure
+  //    waste. Reuses the snapshot list loaded in Pass 2 when available.
+  if (persistence !== undefined && !queryClean) {
     try {
       const snapshots = (await loadFallbackSnapshots()) ?? await persistence.list()
       for (const snap of snapshots) {
@@ -359,11 +499,24 @@ export async function listMirrorRuns(
         if (seen.has(header.id)) continue
         if (header.origin !== 'subagent' || header.parentSession === undefined) continue
         if (parentSessionId !== undefined && header.parentSession !== parentSessionId) continue
+        // Immutable cold run: reuse an earlier fold when present.
+        const cached = cacheGet(header.id)
+        if (cached !== undefined) {
+          runs.push(cached)
+          seen.add(header.id)
+          continue
+        }
         try {
           const events = await readColdEvents(snap.location as { kind: string; path?: string } | undefined, String(header.id), logger)
           if (events === undefined) continue
           const run = foldMirror(header, events)
-          if (run !== undefined) { runs.push(run) }
+          if (run !== undefined) {
+            runs.push(run)
+            // Guarded: the session may have entered the live store while this
+            // scan was reading, or this is the detach-before-drain teardown
+            // window (fold incomplete, 'running', uncached).
+            cacheColdRun(sessions, run)
+          }
           // Mark as seen regardless of fold result: Pass 3 must not
           // re-decompress this session.
           seen.add(header.id)
@@ -409,11 +562,21 @@ export async function readMirrorRun(
     }
   }
 
+  // Cold runs are immutable: reuse an earlier fold when present (live reads
+  // above are always fresh and never consult or populate the cache).
+  const cached = cacheGet(sessionId)
+  if (cached !== undefined) return cached
+
   // Try the sessionQuery corpus (preferred cold path).
   if (query !== undefined) {
     try {
       const snapshot = await query.readSession(sessionId as SessionId)
-      return foldMirror(snapshot.session, snapshot.events)
+      const run = foldMirror(snapshot.session, snapshot.events)
+      // Guarded: `query.readSession` prefers a LIVE session without flagging
+      // it, and the run may have opened during the read — the guard re-checks
+      // liveness after the await and refuses to cache either case.
+      if (run !== undefined) cacheColdRun(sessions, run)
+      return run
     } catch (error) {
       logger?.warn(
         `subagent-antigravity-acp: sessionQuery mirror lookup failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
@@ -432,7 +595,11 @@ export async function readMirrorRun(
       if (snap !== undefined) {
         const events = await readColdEvents(snap.location, sessionId, logger)
         if (events !== undefined) {
-          return foldMirror(snap.header as SessionHeader, events)
+          const run = foldMirror(snap.header as SessionHeader, events)
+          // Guarded: the session may have entered the live store mid-read, or
+          // this is the detach-before-drain teardown window.
+          if (run !== undefined) cacheColdRun(sessions, run)
+          return run
         }
       }
     } catch (error) {

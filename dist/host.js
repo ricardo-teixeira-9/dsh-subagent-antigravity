@@ -2085,6 +2085,29 @@ var useCaseDomain = defineDomain({
 import { readFile } from "node:fs/promises";
 import { zstdDecompressSync } from "node:zlib";
 var MIRROR_PROVIDER = "subagent-antigravity-acp";
+var MAX_COLD_CACHE_ENTRIES = 256;
+var coldMirrorRunCache = /* @__PURE__ */ new Map();
+function cacheGet(sessionId) {
+  const run = coldMirrorRunCache.get(sessionId);
+  if (run === void 0) return void 0;
+  coldMirrorRunCache.delete(sessionId);
+  coldMirrorRunCache.set(sessionId, run);
+  return run;
+}
+function cacheSet(sessionId, run) {
+  coldMirrorRunCache.delete(sessionId);
+  if (coldMirrorRunCache.size >= MAX_COLD_CACHE_ENTRIES) {
+    const oldest = coldMirrorRunCache.keys().next();
+    if (oldest.done !== true) coldMirrorRunCache.delete(oldest.value);
+  }
+  coldMirrorRunCache.set(sessionId, run);
+}
+function cacheColdRun(sessions, run) {
+  if (sessions === void 0) return;
+  if (run.status === "running") return;
+  if (sessions.get(run.sessionId) !== void 0) return;
+  cacheSet(run.sessionId, run);
+}
 var ZSTD_MAGIC = Buffer.from([40, 181, 47, 253]);
 function decodeZstdContainer(raw, logger) {
   const offsets = [];
@@ -2193,23 +2216,48 @@ async function listMirrorRuns(sessions, query, persistence, logger, parentSessio
     }
     return fallbackSnapshots;
   };
+  let queryClean = false;
   if (query !== void 0) {
     try {
       const records = await query.listSessions();
+      queryClean = true;
       for (const record of records) {
         const header = record.header;
         if (seen.has(header.id)) continue;
         if (header.origin !== "subagent" || header.parentSession === void 0) continue;
         if (parentSessionId !== void 0 && header.parentSession !== parentSessionId) continue;
+        if (record.live) {
+          seen.add(header.id);
+          const live = sessions?.get(header.id);
+          if (live !== void 0) {
+            try {
+              const run = foldMirror(live.header, live.snapshotEvents());
+              if (run !== void 0) runs.push(run);
+            } catch (error) {
+              logger?.warn(
+                `subagent-antigravity-acp: mirror read failed for ${String(header.id)}: ${error instanceof Error ? error.message : String(error)}`
+              );
+            }
+          }
+          continue;
+        }
+        const cached = cacheGet(header.id);
+        if (cached !== void 0) {
+          runs.push(cached);
+          seen.add(header.id);
+          continue;
+        }
         try {
-          const events = record.live ? void 0 : (await query.readSession(header.id)).events;
+          const events = (await query.readSession(header.id)).events;
           if (events === void 0) continue;
           const run = foldMirror(header, events);
           if (run !== void 0) {
             runs.push(run);
+            cacheColdRun(sessions, run);
           }
           seen.add(header.id);
         } catch (error) {
+          queryClean = false;
           let fellBack = false;
           const snapshots = await loadFallbackSnapshots();
           if (snapshots !== void 0) {
@@ -2221,6 +2269,7 @@ async function listMirrorRuns(sessions, query, persistence, logger, parentSessio
                   const run = foldMirror(header, events);
                   if (run !== void 0) {
                     runs.push(run);
+                    cacheColdRun(sessions, run);
                     fellBack = true;
                   }
                 }
@@ -2237,12 +2286,13 @@ async function listMirrorRuns(sessions, query, persistence, logger, parentSessio
         }
       }
     } catch (error) {
+      queryClean = false;
       logger?.warn(
         `subagent-antigravity-acp: sessionQuery cold scan failed: ${error instanceof Error ? error.message : String(error)}`
       );
     }
   }
-  if (persistence !== void 0) {
+  if (persistence !== void 0 && !queryClean) {
     try {
       const snapshots = await loadFallbackSnapshots() ?? await persistence.list();
       for (const snap of snapshots) {
@@ -2250,12 +2300,19 @@ async function listMirrorRuns(sessions, query, persistence, logger, parentSessio
         if (seen.has(header.id)) continue;
         if (header.origin !== "subagent" || header.parentSession === void 0) continue;
         if (parentSessionId !== void 0 && header.parentSession !== parentSessionId) continue;
+        const cached = cacheGet(header.id);
+        if (cached !== void 0) {
+          runs.push(cached);
+          seen.add(header.id);
+          continue;
+        }
         try {
           const events = await readColdEvents(snap.location, String(header.id), logger);
           if (events === void 0) continue;
           const run = foldMirror(header, events);
           if (run !== void 0) {
             runs.push(run);
+            cacheColdRun(sessions, run);
           }
           seen.add(header.id);
         } catch (error) {
@@ -2285,10 +2342,14 @@ async function readMirrorRun(sessions, query, persistence, sessionId, logger) {
       return void 0;
     }
   }
+  const cached = cacheGet(sessionId);
+  if (cached !== void 0) return cached;
   if (query !== void 0) {
     try {
       const snapshot = await query.readSession(sessionId);
-      return foldMirror(snapshot.session, snapshot.events);
+      const run = foldMirror(snapshot.session, snapshot.events);
+      if (run !== void 0) cacheColdRun(sessions, run);
+      return run;
     } catch (error) {
       logger?.warn(
         `subagent-antigravity-acp: sessionQuery mirror lookup failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`
@@ -2302,7 +2363,9 @@ async function readMirrorRun(sessions, query, persistence, sessionId, logger) {
       if (snap !== void 0) {
         const events = await readColdEvents(snap.location, sessionId, logger);
         if (events !== void 0) {
-          return foldMirror(snap.header, events);
+          const run = foldMirror(snap.header, events);
+          if (run !== void 0) cacheColdRun(sessions, run);
+          return run;
         }
       }
     } catch (error) {
@@ -2453,14 +2516,17 @@ var MirrorChangeBus = class {
 async function* mirrorChangeStream(bus, parentSessionId, signal) {
   if (signal.aborted) return;
   const state = { wakes: 0, wake: void 0 };
-  const unsubscribe = bus.subscribe(parentSessionId, () => {
-    state.wakes += 1;
-    state.wake?.();
-  });
-  const onAbort = () => {
+  const fireWake = () => {
     const wake = state.wake;
     state.wake = void 0;
     wake?.();
+  };
+  const unsubscribe = bus.subscribe(parentSessionId, () => {
+    state.wakes += 1;
+    fireWake();
+  });
+  const onAbort = () => {
+    fireWake();
   };
   signal.addEventListener("abort", onAbort, { once: true });
   try {

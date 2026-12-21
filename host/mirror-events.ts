@@ -118,15 +118,21 @@ export async function* mirrorChangeStream(
   // subscription or emit a `ready`: the stream is over before it began.
   if (signal.aborted) return
   const state = { wakes: 0, wake: undefined as (() => void) | undefined }
-  const unsubscribe = bus.subscribe(parentSessionId, () => {
-    state.wakes += 1
-    state.wake?.()
-  })
-  const onAbort = (): void => {
+  /** Clear the pending wake and invoke it. Both wake paths (bus notify and
+   *  abort) use this identical bookkeeping, so neither can resolve a stale
+   *  reference and burst-wake handling stays consistent: the `wakes` counter
+   *  is the source of truth for "an item is owed", the cleared `wake` only
+   *  ever suspends a read that has not been resolved yet. */
+  const fireWake = (): void => {
     const wake = state.wake
     state.wake = undefined
     wake?.()
   }
+  const unsubscribe = bus.subscribe(parentSessionId, () => {
+    state.wakes += 1
+    fireWake()
+  })
+  const onAbort = (): void => { fireWake() }
   signal.addEventListener('abort', onAbort, { once: true })
   try {
     yield { type: 'ready' }
