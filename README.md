@@ -11,6 +11,8 @@ This plugin is the one in its category that **thinks before it spends**: it prob
 - **Headless delegation** — drives the official `agy` binary (argv only, never a shell) via DSH's `subprocess` seam; the child never sees the parent conversation and returns only its final answer.
 - **Interactive ACP transport** (new in v0.6.0) — persistent `agy acp --stdio` with bidirectional JSON-RPC 2.0, enabling streaming updates, multi-turn sessions, and native permission prompts. Switch via `transport: "acp"` in the plugin config.
 - **Session mirroring for transparency** (new in v0.6.0) — every ACP delegation is mirrored into a durable DSH child session (`origin: subagent`, `one-shot` descriptor) so you can inspect exactly what the subagent did: the prompt, tool calls with arguments, tool results, reasoning, and the final assistant message. The mirror is best-effort — a failure to create or append never fails the delegation itself.
+- **Side-card delegation inspector** (new in v0.7.0) — DSH 0.3 moved the subagent catalog out of the session-header dropdown, so the plugin surfaces delegations as an expandable **Antigravity delegations** section in the right-hand session side card (alongside Environment / Context / Subagents). Each delegation is a row with a status icon, title, and relative time; clicking a row expands its full mirror transcript inline.
+- **Live delegation streaming** (new in v0.7.0) — mirror events are pushed to the side card in real time over a plugin-owned Typert Remote stream (wake-up frames over the api gateway's WebSocket mux), with a coalesced refetch and a slow safety-net poll. Rows, steps, and status update as the delegation runs; cold mirror runs are memoized in a bounded LRU cache so live updates never re-scan disk or poison the cache.
 - **Model catalog** — the panel reads `agy models` and groups models into families with their effort tiers; effort options are filtered per selected model.
 - **Structured output & diagnostics** — parses the `agy` JSON envelope defensively and surfaces actionable diagnostics (including the headless auto-denial signature) back to the agent.
 - **Durable storage** — use cases live in a DSH storage domain (`antigravity_use_cases`), validated by a zod schema at the boundary.
@@ -113,6 +115,12 @@ npm run build       # esbuild bundles for host (ESM, node22) + client (browser)
 ```
 
 The host bundle MUST stay ESM: DSH core concurrently `import()`s the ESM DSH packages at boot, and a CJS `require()` of those modules mid-import crashes. The client bundle is wrapped in `window.__ModuleLoader__.load(...)` and externalizes react and the DSH client seeds; `@deepseek-ai/dsh-typert-protocol/remote-info` is inlined because the browser module loader has no registered module for that subpath.
+
+## Limitations
+
+- **Inactive subagents cannot be continued.** Once an Antigravity (external) subagent finishes it becomes inactive and cannot receive follow-up messages or be resumed; to iterate on its work, spawn a new delegation. Internal DSH subagents can be resumed.
+- **External delegations are not natively inspectable.** DSH's Subagents tab does not list out-of-process (Antigravity) subagents as inspectable sessions; use the **Antigravity delegations** section in the right-hand side card (or the mirrored child session) to inspect what a delegation did.
+- **Completion notices require an active spawner.** An external delegation's completion notice reaches the spawning session only while that session is active; if the spawner has ended, the notice may not surface. The mirrored session in the side card remains the durable, inspectable record regardless.
 
 ## Security notes
 
