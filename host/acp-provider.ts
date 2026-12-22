@@ -14,7 +14,7 @@
 
 import { randomUUID } from 'node:crypto'
 import type { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
-import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import type { SessionDataService } from '@deepseek-ai/dsh-session-data'
 import type { Logger } from '@deepseek-ai/cordis'
 import {
   NO_START_CAPABILITIES,
@@ -28,7 +28,7 @@ import {
 } from '@deepseek-ai/dsh-subagent'
 import { matchUseCase } from './matching.ts'
 import { AcpClient, type AcpSessionUpdate, type AcpUsageUpdate } from './acp-client.ts'
-import { SessionMirror, type MirrorOutcome } from './mirror.ts'
+import { SessionMirror, type MirrorEffect, type MirrorOutcome } from './mirror.ts'
 import type { QuotaGate } from './quota.ts'
 import type { UseCase } from './types.ts'
 
@@ -101,12 +101,30 @@ export interface AcpProviderDeps {
    */
   sessions?: SessionStore | (() => SessionStore | undefined)
   /**
-   * The durable session persistence service (dsh-session-persistence), used to
-   * write the mirror session's event log to disk so it survives restarts.
-   * Optional: when absent the mirror is in-memory only (ephemeral).
+   * The durable session data service (dsh-session-data), used to construct
+   * each mirror session through the DSH 0.3 data layer (sessionData.create +
+   * sessions.prepare + the enter/announce lifecycle); the mounted persistence
+   * backend stores the events. Optional: when absent the run still works, it
+   * is simply not mirrored (no transparency log).
    * Read live via getter so a late-loading or restarting service is picked up.
    */
-  sessionPersistence?: SessionPersistence | (() => SessionPersistence | undefined)
+  sessionData?: SessionDataService | (() => SessionDataService | undefined)
+  /**
+   * cordis effect-registration seam (wired to `ctx.effect` by the host
+   * service). The mirror registers its enter/announce publication as a
+   * fiber-owned effect; without it the mirror cannot publish safely and is
+   * skipped.
+   */
+  effect?: MirrorEffect
+  /**
+   * Live-change notification seam: called with the parent session id whenever
+   * a mirror run under it observably changes (new run, appended step, run
+   * close). The host service wires it to the mirror-events bus behind the
+   * `mirrorEvents` Remote stream so the client side card updates live
+   * instead of polling. Optional: without it the mirror still works, it is
+   * simply not push-notified.
+   */
+  onChange?: (parentSessionId: string) => void
   /** Logger for best-effort mirror diagnostics; never fails the run. */
   logger: Logger
 }
@@ -340,17 +358,21 @@ export class AcpAntigravityProvider implements SubagentProvider {
     // share one identity; the session itself is created on a later macrotask
     // (see below) so the runtime's post-`start()` duplicate-id check passes.
     const runId = randomUUID() as unknown as SessionId
-    // I6: Resolve sessions/sessionPersistence live via getters so a
+    // I6: Resolve sessions/sessionData live via getters so a
     // late-loading or restarting service is picked up on the next delegation.
     const sessionsStore = typeof this.deps.sessions === 'function'
       ? (this.deps.sessions as () => SessionStore | undefined)()
       : this.deps.sessions
-    const persistSvc = typeof this.deps.sessionPersistence === 'function'
-      ? (this.deps.sessionPersistence as () => SessionPersistence | undefined)()
-      : this.deps.sessionPersistence
-    const mirror = sessionsStore === undefined
-      ? undefined
-      : new SessionMirror(sessionsStore, this.deps.logger, persistSvc)
+    const sessionDataSvc = typeof this.deps.sessionData === 'function'
+      ? (this.deps.sessionData as () => SessionDataService | undefined)()
+      : this.deps.sessionData
+    const effectFn = this.deps.effect
+    // The mirror needs all three seams: the store (live listing), the data
+    // service (construction), and an effect registrar (safe enter/announce
+    // publication). Any missing → the run simply is not mirrored.
+    const mirror = sessionsStore !== undefined && sessionDataSvc !== undefined && effectFn !== undefined
+      ? new SessionMirror(sessionsStore, this.deps.logger, sessionDataSvc, effectFn, this.deps.onChange)
+      : undefined
 
     // Wire the permission policy now that the client exists.
     client.setPermissionHandler(async req => resolvePermission(req as never))

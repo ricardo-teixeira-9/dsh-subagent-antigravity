@@ -16,20 +16,35 @@
  * `one-shot` is the honest mode for a run whose state lives in the external
  * process, and it keeps the mirror out of the resumable-children path.
  *
+ * Since DSH 0.3 the mirror session is constructed through the session-data
+ * layer (`ctx.sessionData.create` + `ctx.sessions.prepare` + the
+ * enter/announce lifecycle): the mounted persistence backend owns the write
+ * handle and stores every event the published session appends, so the mirror
+ * no longer manages persistence handles itself.
+ *
  * The mirror is best-effort. A failure to create or append is logged and never
  * fails the delegation — the run's real result is carried by the runtime's own
  * settlement, independent of this log.
  */
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
-import { createUserMessage, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, createAssistantMessage, createToolResultMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { AssistantStreamRecord, TokenUsage } from '@deepseek-ai/dsh-llm'
-import { SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
 import type { TurnEndReason } from '@deepseek-ai/dsh-session/types'
-import type { SessionHandle, SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+// Session-data layer (DSH 0.3): the mirror constructs sessions through
+// ctx.sessionData + ctx.sessions.prepare. Importing the types also loads the
+// augmentation that types SessionStore's data-construction members.
+import type { SessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
 import { SUBAGENT_DESCRIPTOR_VERSION } from '@deepseek-ai/dsh-subagent'
 import type { Logger } from '@deepseek-ai/cordis'
 import type { AcpSessionUpdate } from './acp-client.ts'
+
+/**
+ * cordis effect-registration seam (wired to `ctx.effect` by the host service).
+ * The mirror registers its enter/announce publication as a fiber-owned effect;
+ * without such a seam the mirror cannot publish safely and is skipped. The
+ * effect body must return its cleanup (cordis effects take no bare-void body).
+ */
+export type MirrorEffect = (execute: () => (() => void), label: string) => void
 
 /** Max accumulated chars (text + reasoning) per mirror turn. Bounds memory on
  *  verbose turns; truncation is silent but the mirror still records the turn. */
@@ -38,15 +53,15 @@ const MAX_MIRROR_CHARS = 16 * 1024 * 1024
 /** One ACP turn projected into the mirror, keyed by the runtime run id. */
 interface MirrorTurn {
   readonly session: Session
-  /** Durable persistence handle; undefined when persistence is unavailable. */
-  handle?: SessionHandle
-  /** Number of events already persisted to the handle. */
-  storedCount: number
-  /** Per-turn persistence serialization chain: every persistSuffix call is
-   *  chained onto the previous one so snapshot + append + storedCount advance
-   *  run strictly serially (fixes the overlapping-append race that dropped
-   *  events and leaked the write handle on close). */
-  persistChain: Promise<void>
+  /** The writable session data. It owns the persistence write handle (the
+   *  session-data layer's backend stores every event the published session
+   *  appends, live); closed at run end — the handle's close drains the routed
+   *  live buffer — and closed again, idempotently, by the publication
+   *  effect's disposer at fiber teardown. */
+  readonly data: SessionData
+  /** Parent session id this run was delegated from (string form), used to
+   *  wake the mirror-change subscribers for the right side card. */
+  readonly parentSessionId: string
   /** Contiguous logical turn counter (ACP emits one turn per delegation). */
   turn: number
   /** Current step within the turn; ACP emits a single step per turn. */
@@ -84,12 +99,37 @@ export class SessionMirror {
   private readonly turns = new Map<string, MirrorTurn>()
   private readonly sessions: SessionStore
   private readonly logger: Logger
-  private readonly persistence?: SessionPersistence
+  private readonly sessionData: SessionDataService
+  private readonly effect: MirrorEffect
+  /** Optional live-change seam: called with the parent session id whenever a
+   *  mirror run observably changes (open success, an appended step, run
+   *  close). Wired by the host service to the mirror-events bus behind the
+   *  `mirrorEvents` Remote stream, so client side cards update live. Never
+   *  fails the delegation: a throwing listener is contained here. */
+  private readonly onChange?: (parentSessionId: string) => void
 
-  constructor(sessions: SessionStore, logger: Logger, persistence?: SessionPersistence) {
+  constructor(
+    sessions: SessionStore,
+    logger: Logger,
+    sessionData: SessionDataService,
+    effect: MirrorEffect,
+    onChange?: (parentSessionId: string) => void,
+  ) {
     this.sessions = sessions
     this.logger = logger
-    this.persistence = persistence
+    this.sessionData = sessionData
+    this.effect = effect
+    this.onChange = onChange
+  }
+
+  /** Wake the change subscribers; best-effort, never throws. */
+  private notifyChange(parentSessionId: string): void {
+    if (this.onChange === undefined) return
+    try {
+      this.onChange(parentSessionId)
+    } catch {
+      // Contained: a broken notification path must never fail the delegation.
+    }
   }
 
   /**
@@ -98,9 +138,13 @@ export class SessionMirror {
    * already taken and a same-id session would collide); the caller schedules
    * this on a later macrotask for that reason.
    *
-   * When a `SessionPersistence` is available, the session's event log is also
-   * written to durable storage (a `.jsonl.zstd` artifact) so the mirror
-   * survives restarts. Persistence failures degrade to in-memory-only.
+   * The session is constructed through the DSH 0.3 data layer:
+   * `sessionData.create` builds the header and the writable data (the mounted
+   * persistence backend owns the write handle and stores the events),
+   * `sessions.prepare` builds the unentered Session, `data.flush()` stores the
+   * pre-publication prefix, and the enter/announce lifecycle runs as a
+   * fiber-owned effect whose disposer detaches the session and closes the data
+   * at fiber teardown.
    *
    * @param runId - the runtime run id; doubles as the mirror session id.
    * @param opts - parent linkage, working directory, display label, model.
@@ -116,46 +160,72 @@ export class SessionMirror {
       prompt: string
     },
   ): Promise<boolean> {
+    let data: SessionData | undefined
     let session: Session
     try {
-      session = this.sessions.create(runId as unknown as SessionId, {
-        meta: {
-          cwd: opts.cwd,
-          parentSession: opts.parentSessionId,
-          // origin:'subagent' makes the subagents tab list the mirror as a
-          // child of the delegating session. The catalog rows for children
-          // with a non-continuable mode are read-only ('external'), which is
-          // the desired behavior: inspect via the plugin's delegation window.
-          origin: 'subagent' as const,
-        },
+      data = await this.sessionData.create(runId as unknown as SessionId, {
+        cwd: opts.cwd,
+        parentSession: opts.parentSessionId,
+        // origin:'subagent' makes the subagents tab list the mirror as a
+        // child of the delegating session. The catalog rows for children
+        // with a non-continuable mode are read-only ('external'), which is
+        // the desired behavior: inspect via the plugin's delegation window.
+        origin: 'subagent' as const,
       })
+      session = this.sessions.prepare(data, { mode: 'create' })
     } catch (err) {
-      // A collision (id already exists) or store rejection must not fail the
-      // delegation; skip mirroring for this run and say so once.
+      // A collision (id already exists) or data/store rejection must not fail
+      // the delegation; skip mirroring for this run and say so once.
+      if (data !== undefined) {
+        try { await data.close() } catch { /* best-effort cleanup */ }
+      }
       this.logger.warn(
         `subagent-antigravity-acp: mirror session create failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
       )
       return false
     }
 
-    // Open a durable persistence handle so the mirror survives restarts.
-    // Best-effort: a persistence failure degrades to in-memory-only.
-    let handle: SessionHandle | undefined
-    if (this.persistence !== undefined) {
-      try {
-        handle = await this.persistence.create(session.header)
-      } catch (err) {
-        this.logger.warn(
-          `subagent-antigravity-acp: mirror persistence create failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
-        )
-      }
+    try {
+      // Store the pre-publication prefix (header/seed buffer) before handing
+      // the data to the store; once the session is published, the persistence
+      // backend's session/event listener writes live events itself.
+      await data.flush()
+      // Publish under a fiber-owned effect: enter installs the store's
+      // publication hooks, announce enables appends (a throwing
+      // session/created listener rolls the attach back instead of leaking
+      // it). The disposer detaches the session and closes the data at fiber
+      // teardown; both are idempotent with the run-end cleanup in close().
+      this.effect(() => {
+        const detach = this.sessions.enter(session)
+        try {
+          this.sessions.announce(session)
+        } catch (err) {
+          detach()
+          throw err
+        }
+        return () => {
+          detach()
+          data.close().catch((err: unknown) => {
+            this.logger.warn(
+              `subagent-antigravity-acp: mirror teardown close failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
+            )
+          })
+        }
+      }, `subagent-antigravity-acp: mirror ${runId}`)
+    } catch (err) {
+      // Publication failed (duplicate store id, failed announcement, …): the
+      // session is unusable; release the write handle and skip mirroring.
+      try { await data.close() } catch { /* best-effort cleanup */ }
+      this.logger.warn(
+        `subagent-antigravity-acp: mirror publish failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return false
     }
 
     const turn: MirrorTurn = {
       session,
-      ...(handle === undefined ? {} : { handle }),
-      storedCount: 0,
-      persistChain: Promise.resolve(),
+      data,
+      parentSessionId: String(opts.parentSessionId),
       turn: 1,
       step: 1,
       openToolCalls: new Map(), anonToolCounter: 0,
@@ -189,39 +259,20 @@ export class SessionMirror {
       )
       turn.opened = true
     } catch (err) {
-      // I7: session.append() failed — the in-memory session is unusable.
-      // Return false and do NOT insert into this.turns so the caller knows
+      // I7: session.append() failed — the session is unusable. Release the
+      // write handle, and do NOT insert into this.turns so the caller knows
       // the mirror is broken and subsequent update()/close() calls are no-ops.
-      // Close the handle to avoid leaking the write lock.
-      if (handle !== undefined) {
-        try { await handle.close() } catch { /* best-effort cleanup */ }
-      }
+      try { await data.close() } catch { /* best-effort cleanup */ }
       this.logger.warn(
         `subagent-antigravity-acp: mirror open append failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
       )
       return false
     }
 
-    try {
-      // Persist the initial events.
-      await this.persistSuffix(turn)
-    } catch (err) {
-      // Initial persistSuffix failed. Degrade to in-memory-only (like
-      // persistence.create() failure does) rather than returning false and
-      // leaving an orphaned "running" session in the SessionStore. Close
-      // the handle to avoid leaking the write lock, then clear it from the
-      // turn so subsequent updates skip persistence.
-      if (handle !== undefined) {
-        try { await handle.close() } catch { /* best-effort cleanup */ }
-        turn.handle = undefined
-      }
-      this.logger.warn(
-        `subagent-antigravity-acp: mirror open persist failed for run ${runId}, degrading to in-memory: ${err instanceof Error ? err.message : String(err)}`,
-      )
-      // Fall through to add the turn to this.turns as in-memory-only.
-    }
-
     this.turns.set(runId, turn)
+    // The run is live and listed: wake the side-card subscribers so a new
+    // delegation row appears without waiting for the next poll.
+    this.notifyChange(turn.parentSessionId)
     return true
   }
 
@@ -230,20 +281,18 @@ export class SessionMirror {
     const turn = this.turns.get(runId)
     if (turn === undefined || turn.closed) return
     try {
-      const before = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount)).length
-      this.foldUpdate(turn, update)
-      const after = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount)).length
-      // Only persist when the fold actually appended events. Chaining a
-      // no-op persist on every streamed chunk wastes a microtask + snapshot.
-      if (after > before) {
-        void this.persistSuffix(turn).catch((err: unknown) => {
-          this.logger.warn(
-            `subagent-antigravity-acp: mirror persist failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
-          )
-        })
-      }
+      // Only updates that APPEND an event change the folded view (tool
+      // calls, tool results); streamed text/reasoning chunks accumulate in
+      // memory and land as one assistant message at close, so they stay
+      // silent here instead of waking a refetch per token chunk.
+      const appended = this.foldUpdate(turn, update)
+      if (appended) this.notifyChange(turn.parentSessionId)
     } catch (err) {
       // A single malformed update must not abort the stream; log and continue.
+      // Persistence is the session-data backend's job: once the mirror
+      // session is published, its session/event listener writes every
+      // appended event into the persistence handle, so folding needs no
+      // manual persist step.
       this.logger.warn(
         `subagent-antigravity-acp: mirror update failed (${update.sessionUpdate}) for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
       )
@@ -251,11 +300,15 @@ export class SessionMirror {
   }
 
   /**
-   * Finalize the assistant message and close the turn. Safe to call once;
-   * a second call is a no-op.
+   * Finalize the assistant message and close the turn. Safe to call once; a
+   * second call is a no-op.
    *
-   * Persists the final suffix and closes the durable handle (flush + close)
-   * so the mirror session survives restarts.
+   * Releases the write handle so the mirror survives restarts: the handle's
+   * close() drains the routed live buffer (the persistence backend writes
+   * every appended event live) before releasing the lease. The store entry
+   * stays for the process lifetime (the delegation panel lists live mirrors);
+   * the publication effect's disposer detaches the session and closes the
+   * data again at fiber teardown — idempotent.
    *
    * @param outcome - terminal disposition to record on `turn/end`.
    */
@@ -263,7 +316,7 @@ export class SessionMirror {
     const turn = this.turns.get(runId)
     if (turn === undefined || turn.closed) return
     turn.closed = true
-    const { session } = turn
+    const { session, data } = turn
     try {
       // Close any tool calls the agent left open (no result streamed).
       for (const [, open] of turn.openToolCalls) {
@@ -301,62 +354,43 @@ export class SessionMirror {
 
       session.append('step/end', { turn: turn.turn, step: turn.step })
       session.append('turn/end', { turn: turn.turn, reason: toTurnEndReason(outcome) })
-
-      // Persist the final suffix and close the durable handle. The handle
-      // close runs in a finally so a persist failure cannot leak the write
-      // lock (the previous catch-skip path left the handle open forever).
-      try {
-        await this.persistSuffix(turn)
-      } finally {
-        if (turn.handle !== undefined) {
-          await turn.handle.close()
-        }
-      }
     } catch (err) {
       this.logger.warn(
         `subagent-antigravity-acp: mirror close failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
       )
     } finally {
-      // I4: Close the persistence handle in the OUTER finally so an append()
-      // or persistSuffix() throw cannot leak the write lock. The inner
-      // try/finally around persistSuffix is now redundant but kept for
-      // clarity (double-close is safe — handle.close() is idempotent).
-      if (turn.handle !== undefined) {
-        try { await turn.handle.close() } catch { /* best-effort cleanup */ }
-        turn.handle = undefined
+      // I4: Release the write handle in the OUTER finally so an append() throw
+      // cannot leak it. The handle's close() drains the routed live buffer
+      // (durability) before releasing the lease. Do NOT call data.flush()
+      // here: the session is in the store and its events are already routed
+      // live to the handle — a post-entry flush re-appends from the
+      // provider's storedCount against the handle's advanced live cursor and
+      // trips `assertContiguous` (the SessionData.flush contract is
+      // pre-publication only; agent-loop's appendUnstoredSuffix never runs
+      // post-entry). The effect disposer closes the data again at fiber
+      // teardown (idempotent).
+      try {
+        await turn.data.close()
+      } catch (err) {
+        this.logger.warn(
+          `subagent-antigravity-acp: mirror data release failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`,
+        )
       }
       this.turns.delete(runId)
+      // The run reached its terminal state: wake the side-card subscribers
+      // (status icon flips, final answer step appears). Runs in the finally
+      // so even a partially failed close reports the state change.
+      this.notifyChange(turn.parentSessionId)
     }
   }
 
   /**
-   * Append the unsaved event suffix to the durable persistence handle.
-   * Mirrors the agent-loop's `appendUnstoredSuffix` pattern.
-   *
-   * Serialized through a per-turn promise chain: concurrent callers (an
-   * update overlapping another update, or close overlapping an update) chain
-   * onto the previous append so snapshot + append + storedCount advance run
-   * strictly in order. Without this, two overlapping calls snapshot the same
-   * seq range, the second append trips `assertContiguous` ("append seq
-   * mismatch"), events are dropped, and a close-raced failure skips the
-   * handle close and leaks the write lock.
+   * Fold one update into the turn.
+   * @returns true when the fold appended at least one session event (the
+   *   folded view changed and subscribers should wake); false for the
+   *   silent chunk/telemetry folds.
    */
-  private persistSuffix(turn: MirrorTurn): Promise<void> {
-    const next = turn.persistChain.then(async () => {
-      if (turn.handle === undefined) return
-      const suffix = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount))
-      if (suffix.length > 0) {
-        await turn.handle.append(suffix)
-        turn.storedCount += suffix.length
-      }
-    })
-    // Keep the chain alive even on failure so later calls still run; the
-    // caller's own catch logs the error.
-    turn.persistChain = next.catch(() => { /* error surfaced by caller */ })
-    return next
-  }
-
-  private foldUpdate(turn: MirrorTurn, update: AcpSessionUpdate): void {
+  private foldUpdate(turn: MirrorTurn, update: AcpSessionUpdate): boolean {
     const { session } = turn
     switch (update.sessionUpdate) {
       case 'agent_message_chunk': {
@@ -372,7 +406,7 @@ export class SessionMirror {
             turn.mirrorCharCount += text.length
           }
         }
-        break
+        return false
       }
       case 'agent_thought_chunk': {
         const content = update.content as { type?: string; text?: string } | undefined
@@ -384,7 +418,7 @@ export class SessionMirror {
             turn.mirrorCharCount += text.length
           }
         }
-        break
+        return false
       }
       case 'tool_call': {
         const call = update as { toolCallId?: string; name?: string; title?: string; kind?: string; rawInput?: unknown; args?: unknown }
@@ -403,7 +437,7 @@ export class SessionMirror {
           arguments: safeJson(call.rawInput ?? call.args ?? {}),
         })
         turn.openToolCalls.set(rawId, { callId, seq: event.seq })
-        break
+        return true
       }
       case 'tool_call_update': {
         const call = update as { toolCallId?: string; name?: string; title?: string; kind?: string; status?: string; rawInput?: unknown; args?: unknown; content?: unknown; rawOutput?: unknown }
@@ -420,21 +454,21 @@ export class SessionMirror {
           for (const key of turn.openToolCalls.keys()) {
             if (key.startsWith('tool-anon-')) lastAnon = key
           }
-          if (lastAnon === undefined) break // no open anonymous call to update
+          if (lastAnon === undefined) return false // no open anonymous call to update
           rawId = lastAnon
         }
         const open = turn.openToolCalls.get(rawId)
-        if (open === undefined) break
+        if (open === undefined) return false
         // A status-less update is NOT terminal: treat it as an intermediate
         // progress note and keep the call open so the final result is captured.
         // Only explicit terminal statuses close the call.
         const status = call.status
-        if (status === undefined) break
+        if (status === undefined) return false
         const isTerminal = status === 'completed' || status === 'failed' || status === 'error' || status === 'cancelled' || status === 'canceled'
         if (!isTerminal) {
           // Record the intermediate update as a progress note (optional)
           // but do NOT close the tool call.
-          break
+          return false
         }
         const isError = status === 'failed' || status === 'error' || status === 'cancelled' || status === 'canceled'
         session.append('tool/result', serializable({
@@ -448,16 +482,16 @@ export class SessionMirror {
           ...(isError ? { error: { name: 'AcpToolError', code: 'tool-failed', reason: `tool status=${status}` } } : {}),
         }), { surfaceOp: 'append' })
         turn.openToolCalls.delete(rawId)
-        break
+        return true
       }
       case 'usage_update': {
         // ACP `usage_update` is quota telemetry, not token usage; ignore for
         // the token-usage field (the mirror records no token accounting it
         // does not actually have).
-        break
+        return false
       }
       default:
-        break
+        return false
     }
   }
 }
@@ -465,13 +499,14 @@ export class SessionMirror {
 /**
  * JSON round-trip an event payload before appending.
  *
- * `Session.append` validates that the event data is JSON-serializable
- * (via `JSON.stringify` → `JSON.parse`). The `create*Message` factories
- * return objects with branded/branded-like properties that survive
- * `JSON.stringify` but fail the internal snapshot check because they carry
- * `undefined` prototype-chain fields or symbol-keyed metadata. A plain
- * `JSON.parse(JSON.stringify(...))` produces a clean, serializable plain
- * object that always passes.
+ * `Session.append` validates that the event data is JSON-serializable (via a
+ * snapshot check). The `create*Message` factories return objects with
+ * branded/branded-like properties; whether they pass that check depends on
+ * the dsh-llm version (the 0.3 factories have plain prototypes and pass raw;
+ * older ones carried undefined prototype-chain fields or symbol-keyed
+ * metadata that failed it). A plain `JSON.parse(JSON.stringify(...))`
+ * produces a clean, serializable plain object that always passes —
+ * defense-in-depth against payload-shape drift.
  */
 function serializable<T>(payload: T): T {
   return JSON.parse(JSON.stringify(payload)) as T

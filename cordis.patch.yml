@@ -6,9 +6,11 @@
 # `subagent_agy`. Both are host-level so every preset and session can reach
 # them without editing preset layers.
 #
-# Peer-dependency names are ranged against the running DSH 0.2.x so the
-# profile's package manager resolves them to the DSH installation copies
-# (already present as symlinks in the profile's node_modules).
+# The plugin declares engines.dsh ^0.3.0-rc.4 (the running DSH line, which
+# decides compatibility on its own); the peer-dependency names are ranged
+# against it so the profile's package manager resolves them to the DSH
+# installation copies (already present as symlinks in the profile's
+# node_modules).
 - insert:
     - id: subagent-antigravity
       name: 'dsh-subagent-antigravity'

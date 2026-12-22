@@ -32,6 +32,12 @@ const hostExternals = [
   '@deepseek-ai/dsh-llm',
   '@deepseek-ai/dsh-subagent',
   '@deepseek-ai/dsh-session',
+  // Session-data layer (0.3.x): the mirror imports SessionData/
+  // SessionDataService types from dsh-session-data (whose augmentation types
+  // SessionStore's data-construction members). The link exists for
+  // typecheck/test resolution; the bundle's runtime import is type-only and
+  // stripped by esbuild.
+  '@deepseek-ai/dsh-session-data',
   '@deepseek-ai/dsh-session-persistence',
   '@deepseek-ai/dsh-session-query',
   '@deepseek-ai/dsh-subprocess',

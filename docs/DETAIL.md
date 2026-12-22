@@ -1,16 +1,17 @@
 # Antigravity subagent
 
 Delegates a self-contained task to Google Antigravity by driving the official
-`agy` CLI in headless mode, and publishes the result as a model-visible
-delegation tool named `subagent_agy`. A sidebar panel manages per-use-case
-routing (model, effort, mode, sandbox).
+`agy` CLI (headless one-shot or interactive ACP transport), and publishes the
+result as a model-visible delegation tool named `subagent_agy`. A sidebar
+panel manages per-use-case routing (model, effort, mode, sandbox).
 
 ## What it does
 
-- Registers an `antigravity` provider on the host subagent registry. Each
-  delegation spawns `agy` in headless mode (`-p <prompt> --output-format json`),
-  parses the JSON envelope, and returns the final response as the child's
-  output.
+- Registers an `antigravity` provider on the host subagent registry. Headless
+  delegations spawn `agy -p <prompt> --output-format json` and parse the JSON
+  envelope; the interactive ACP transport (`agy acp --stdio`, bidirectional
+  JSON-RPC) adds streaming updates, multi-turn sessions, and native permission
+  prompts. Both return the final response as the child's output.
 - **Quota gate** — before each delegation, probes the account quota through
   `agy usage --json` (cached, TTL-configurable). When any quota bucket's usage
   (`100% − remaining_fraction`) is at or above the configured threshold, a

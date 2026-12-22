@@ -505,18 +505,34 @@ import {
 
 // host/mirror.ts
 import { createUserMessage, createAssistantMessage, createToolResultMessage } from "@deepseek-ai/dsh-llm";
-import { SessionLogOffset } from "@deepseek-ai/dsh-session";
 import { SUBAGENT_DESCRIPTOR_VERSION } from "@deepseek-ai/dsh-subagent";
 var MAX_MIRROR_CHARS = 16 * 1024 * 1024;
 var SessionMirror = class {
   turns = /* @__PURE__ */ new Map();
   sessions;
   logger;
-  persistence;
-  constructor(sessions, logger, persistence) {
+  sessionData;
+  effect;
+  /** Optional live-change seam: called with the parent session id whenever a
+   *  mirror run observably changes (open success, an appended step, run
+   *  close). Wired by the host service to the mirror-events bus behind the
+   *  `mirrorEvents` Remote stream, so client side cards update live. Never
+   *  fails the delegation: a throwing listener is contained here. */
+  onChange;
+  constructor(sessions, logger, sessionData, effect, onChange) {
     this.sessions = sessions;
     this.logger = logger;
-    this.persistence = persistence;
+    this.sessionData = sessionData;
+    this.effect = effect;
+    this.onChange = onChange;
+  }
+  /** Wake the change subscribers; best-effort, never throws. */
+  notifyChange(parentSessionId) {
+    if (this.onChange === void 0) return;
+    try {
+      this.onChange(parentSessionId);
+    } catch {
+    }
   }
   /**
    * Create the mirror child session and open its first turn. Must be called
@@ -524,49 +540,77 @@ var SessionMirror = class {
    * already taken and a same-id session would collide); the caller schedules
    * this on a later macrotask for that reason.
    *
-   * When a `SessionPersistence` is available, the session's event log is also
-   * written to durable storage (a `.jsonl.zstd` artifact) so the mirror
-   * survives restarts. Persistence failures degrade to in-memory-only.
+   * The session is constructed through the DSH 0.3 data layer:
+   * `sessionData.create` builds the header and the writable data (the mounted
+   * persistence backend owns the write handle and stores the events),
+   * `sessions.prepare` builds the unentered Session, `data.flush()` stores the
+   * pre-publication prefix, and the enter/announce lifecycle runs as a
+   * fiber-owned effect whose disposer detaches the session and closes the data
+   * at fiber teardown.
    *
    * @param runId - the runtime run id; doubles as the mirror session id.
    * @param opts - parent linkage, working directory, display label, model.
    * @returns true when a mirror was created and is ready to receive updates.
    */
   async open(runId, opts) {
+    let data;
     let session;
     try {
-      session = this.sessions.create(runId, {
-        meta: {
-          cwd: opts.cwd,
-          parentSession: opts.parentSessionId,
-          // origin:'subagent' makes the subagents tab list the mirror as a
-          // child of the delegating session. The catalog rows for children
-          // with a non-continuable mode are read-only ('external'), which is
-          // the desired behavior: inspect via the plugin's delegation window.
-          origin: "subagent"
-        }
+      data = await this.sessionData.create(runId, {
+        cwd: opts.cwd,
+        parentSession: opts.parentSessionId,
+        // origin:'subagent' makes the subagents tab list the mirror as a
+        // child of the delegating session. The catalog rows for children
+        // with a non-continuable mode are read-only ('external'), which is
+        // the desired behavior: inspect via the plugin's delegation window.
+        origin: "subagent"
       });
+      session = this.sessions.prepare(data, { mode: "create" });
     } catch (err) {
+      if (data !== void 0) {
+        try {
+          await data.close();
+        } catch {
+        }
+      }
       this.logger.warn(
         `subagent-antigravity-acp: mirror session create failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
       );
       return false;
     }
-    let handle;
-    if (this.persistence !== void 0) {
+    try {
+      await data.flush();
+      this.effect(() => {
+        const detach = this.sessions.enter(session);
+        try {
+          this.sessions.announce(session);
+        } catch (err) {
+          detach();
+          throw err;
+        }
+        return () => {
+          detach();
+          data.close().catch((err) => {
+            this.logger.warn(
+              `subagent-antigravity-acp: mirror teardown close failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
+            );
+          });
+        };
+      }, `subagent-antigravity-acp: mirror ${runId}`);
+    } catch (err) {
       try {
-        handle = await this.persistence.create(session.header);
-      } catch (err) {
-        this.logger.warn(
-          `subagent-antigravity-acp: mirror persistence create failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
-        );
+        await data.close();
+      } catch {
       }
+      this.logger.warn(
+        `subagent-antigravity-acp: mirror publish failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return false;
     }
     const turn = {
       session,
-      ...handle === void 0 ? {} : { handle },
-      storedCount: 0,
-      persistChain: Promise.resolve(),
+      data,
+      parentSessionId: String(opts.parentSessionId),
       turn: 1,
       step: 1,
       openToolCalls: /* @__PURE__ */ new Map(),
@@ -597,32 +641,17 @@ var SessionMirror = class {
       );
       turn.opened = true;
     } catch (err) {
-      if (handle !== void 0) {
-        try {
-          await handle.close();
-        } catch {
-        }
+      try {
+        await data.close();
+      } catch {
       }
       this.logger.warn(
         `subagent-antigravity-acp: mirror open append failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
       );
       return false;
     }
-    try {
-      await this.persistSuffix(turn);
-    } catch (err) {
-      if (handle !== void 0) {
-        try {
-          await handle.close();
-        } catch {
-        }
-        turn.handle = void 0;
-      }
-      this.logger.warn(
-        `subagent-antigravity-acp: mirror open persist failed for run ${runId}, degrading to in-memory: ${err instanceof Error ? err.message : String(err)}`
-      );
-    }
     this.turns.set(runId, turn);
+    this.notifyChange(turn.parentSessionId);
     return true;
   }
   /** Fold one ACP `session/update` notification into the open mirror turn. */
@@ -630,16 +659,8 @@ var SessionMirror = class {
     const turn = this.turns.get(runId);
     if (turn === void 0 || turn.closed) return;
     try {
-      const before = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount)).length;
-      this.foldUpdate(turn, update);
-      const after = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount)).length;
-      if (after > before) {
-        void this.persistSuffix(turn).catch((err) => {
-          this.logger.warn(
-            `subagent-antigravity-acp: mirror persist failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
-          );
-        });
-      }
+      const appended = this.foldUpdate(turn, update);
+      if (appended) this.notifyChange(turn.parentSessionId);
     } catch (err) {
       this.logger.warn(
         `subagent-antigravity-acp: mirror update failed (${update.sessionUpdate}) for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
@@ -647,11 +668,15 @@ var SessionMirror = class {
     }
   }
   /**
-   * Finalize the assistant message and close the turn. Safe to call once;
-   * a second call is a no-op.
+   * Finalize the assistant message and close the turn. Safe to call once; a
+   * second call is a no-op.
    *
-   * Persists the final suffix and closes the durable handle (flush + close)
-   * so the mirror session survives restarts.
+   * Releases the write handle so the mirror survives restarts: the handle's
+   * close() drains the routed live buffer (the persistence backend writes
+   * every appended event live) before releasing the lease. The store entry
+   * stays for the process lifetime (the delegation panel lists live mirrors);
+   * the publication effect's disposer detaches the session and closes the
+   * data again at fiber teardown — idempotent.
    *
    * @param outcome - terminal disposition to record on `turn/end`.
    */
@@ -659,7 +684,7 @@ var SessionMirror = class {
     const turn = this.turns.get(runId);
     if (turn === void 0 || turn.closed) return;
     turn.closed = true;
-    const { session } = turn;
+    const { session, data } = turn;
     try {
       for (const [, open] of turn.openToolCalls) {
         session.append("tool/result", serializable({
@@ -693,53 +718,28 @@ var SessionMirror = class {
       }
       session.append("step/end", { turn: turn.turn, step: turn.step });
       session.append("turn/end", { turn: turn.turn, reason: toTurnEndReason(outcome) });
-      try {
-        await this.persistSuffix(turn);
-      } finally {
-        if (turn.handle !== void 0) {
-          await turn.handle.close();
-        }
-      }
     } catch (err) {
       this.logger.warn(
         `subagent-antigravity-acp: mirror close failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
       );
     } finally {
-      if (turn.handle !== void 0) {
-        try {
-          await turn.handle.close();
-        } catch {
-        }
-        turn.handle = void 0;
+      try {
+        await turn.data.close();
+      } catch (err) {
+        this.logger.warn(
+          `subagent-antigravity-acp: mirror data release failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`
+        );
       }
       this.turns.delete(runId);
+      this.notifyChange(turn.parentSessionId);
     }
   }
   /**
-   * Append the unsaved event suffix to the durable persistence handle.
-   * Mirrors the agent-loop's `appendUnstoredSuffix` pattern.
-   *
-   * Serialized through a per-turn promise chain: concurrent callers (an
-   * update overlapping another update, or close overlapping an update) chain
-   * onto the previous append so snapshot + append + storedCount advance run
-   * strictly in order. Without this, two overlapping calls snapshot the same
-   * seq range, the second append trips `assertContiguous` ("append seq
-   * mismatch"), events are dropped, and a close-raced failure skips the
-   * handle close and leaks the write lock.
+   * Fold one update into the turn.
+   * @returns true when the fold appended at least one session event (the
+   *   folded view changed and subscribers should wake); false for the
+   *   silent chunk/telemetry folds.
    */
-  persistSuffix(turn) {
-    const next = turn.persistChain.then(async () => {
-      if (turn.handle === void 0) return;
-      const suffix = turn.session.snapshotEvents(SessionLogOffset(turn.storedCount));
-      if (suffix.length > 0) {
-        await turn.handle.append(suffix);
-        turn.storedCount += suffix.length;
-      }
-    });
-    turn.persistChain = next.catch(() => {
-    });
-    return next;
-  }
   foldUpdate(turn, update) {
     const { session } = turn;
     switch (update.sessionUpdate) {
@@ -753,7 +753,7 @@ var SessionMirror = class {
             turn.mirrorCharCount += text.length;
           }
         }
-        break;
+        return false;
       }
       case "agent_thought_chunk": {
         const content = update.content;
@@ -765,7 +765,7 @@ var SessionMirror = class {
             turn.mirrorCharCount += text.length;
           }
         }
-        break;
+        return false;
       }
       case "tool_call": {
         const call = update;
@@ -780,7 +780,7 @@ var SessionMirror = class {
           arguments: safeJson(call.rawInput ?? call.args ?? {})
         });
         turn.openToolCalls.set(rawId, { callId, seq: event.seq });
-        break;
+        return true;
       }
       case "tool_call_update": {
         const call = update;
@@ -792,16 +792,16 @@ var SessionMirror = class {
           for (const key of turn.openToolCalls.keys()) {
             if (key.startsWith("tool-anon-")) lastAnon = key;
           }
-          if (lastAnon === void 0) break;
+          if (lastAnon === void 0) return false;
           rawId = lastAnon;
         }
         const open = turn.openToolCalls.get(rawId);
-        if (open === void 0) break;
+        if (open === void 0) return false;
         const status = call.status;
-        if (status === void 0) break;
+        if (status === void 0) return false;
         const isTerminal = status === "completed" || status === "failed" || status === "error" || status === "cancelled" || status === "canceled";
         if (!isTerminal) {
-          break;
+          return false;
         }
         const isError = status === "failed" || status === "error" || status === "cancelled" || status === "canceled";
         session.append("tool/result", serializable({
@@ -815,13 +815,13 @@ var SessionMirror = class {
           ...isError ? { error: { name: "AcpToolError", code: "tool-failed", reason: `tool status=${status}` } } : {}
         }), { surfaceOp: "append" });
         turn.openToolCalls.delete(rawId);
-        break;
+        return true;
       }
       case "usage_update": {
-        break;
+        return false;
       }
       default:
-        break;
+        return false;
     }
   }
 };
@@ -1065,8 +1065,9 @@ var AcpAntigravityProvider = class {
     });
     const runId = randomUUID2();
     const sessionsStore = typeof this.deps.sessions === "function" ? this.deps.sessions() : this.deps.sessions;
-    const persistSvc = typeof this.deps.sessionPersistence === "function" ? this.deps.sessionPersistence() : this.deps.sessionPersistence;
-    const mirror = sessionsStore === void 0 ? void 0 : new SessionMirror(sessionsStore, this.deps.logger, persistSvc);
+    const sessionDataSvc = typeof this.deps.sessionData === "function" ? this.deps.sessionData() : this.deps.sessionData;
+    const effectFn = this.deps.effect;
+    const mirror = sessionsStore !== void 0 && sessionDataSvc !== void 0 && effectFn !== void 0 ? new SessionMirror(sessionsStore, this.deps.logger, sessionDataSvc, effectFn, this.deps.onChange) : void 0;
     client.setPermissionHandler(async (req) => resolvePermission(req));
     let cancelled = false;
     let abortTimer = null;
@@ -2084,8 +2085,31 @@ var useCaseDomain = defineDomain({
 import { readFile } from "node:fs/promises";
 import { zstdDecompressSync } from "node:zlib";
 var MIRROR_PROVIDER = "subagent-antigravity-acp";
+var MAX_COLD_CACHE_ENTRIES = 256;
+var coldMirrorRunCache = /* @__PURE__ */ new Map();
+function cacheGet(sessionId) {
+  const run = coldMirrorRunCache.get(sessionId);
+  if (run === void 0) return void 0;
+  coldMirrorRunCache.delete(sessionId);
+  coldMirrorRunCache.set(sessionId, run);
+  return run;
+}
+function cacheSet(sessionId, run) {
+  coldMirrorRunCache.delete(sessionId);
+  if (coldMirrorRunCache.size >= MAX_COLD_CACHE_ENTRIES) {
+    const oldest = coldMirrorRunCache.keys().next();
+    if (oldest.done !== true) coldMirrorRunCache.delete(oldest.value);
+  }
+  coldMirrorRunCache.set(sessionId, run);
+}
+function cacheColdRun(sessions, run) {
+  if (sessions === void 0) return;
+  if (run.status === "running") return;
+  if (sessions.get(run.sessionId) !== void 0) return;
+  cacheSet(run.sessionId, run);
+}
 var ZSTD_MAGIC = Buffer.from([40, 181, 47, 253]);
-function decodeZstdContainer(raw) {
+function decodeZstdContainer(raw, logger) {
   const offsets = [];
   for (let i = 0; i + 4 <= raw.length; i++) {
     if (raw[i] === 40 && raw[i + 1] === 181 && raw[i + 2] === 47 && raw[i + 3] === 253) {
@@ -2099,20 +2123,33 @@ function decodeZstdContainer(raw) {
       return raw.toString("utf8");
     }
   }
+  const MAX_END_WALK = 64;
   const chunks = [];
   for (let k = 0; k < offsets.length; k++) {
     const start = offsets[k];
-    try {
-      chunks.push(zstdDecompressSync(raw.subarray(start)).toString("utf8"));
-    } catch {
+    let decoded = false;
+    for (let e = k + 1; e <= Math.min(k + MAX_END_WALK, offsets.length); e++) {
+      const end = e < offsets.length ? offsets[e] : raw.length;
+      if (end <= start) continue;
+      try {
+        chunks.push(zstdDecompressSync(raw.subarray(start, end)).toString("utf8"));
+        decoded = true;
+        break;
+      } catch {
+      }
+    }
+    if (!decoded) {
+      logger?.warn(
+        `subagent-antigravity-acp: undecodable zstd region at offset ${String(start)} \u2014 no decodable frame (false-positive magic or corrupt data); skipped`
+      );
     }
   }
   return chunks.join("");
 }
-async function readSessionLogText(path) {
+async function readSessionLogText(path, logger) {
   const raw = await readFile(path);
   if (raw.length >= 4 && raw.subarray(0, 4).equals(ZSTD_MAGIC)) {
-    return decodeZstdContainer(raw);
+    return decodeZstdContainer(raw, logger);
   }
   if (path.endsWith(".zstd")) {
     return raw.toString("utf8");
@@ -2136,7 +2173,7 @@ function parseEventLines(text) {
 async function readColdEvents(location, sessionId, logger) {
   if (location !== void 0 && location.kind === "jsonl" && location.path !== void 0) {
     try {
-      const text = await readSessionLogText(location.path);
+      const text = await readSessionLogText(location.path, logger);
       return parseEventLines(text);
     } catch (error) {
       logger?.warn(
@@ -2179,23 +2216,48 @@ async function listMirrorRuns(sessions, query, persistence, logger, parentSessio
     }
     return fallbackSnapshots;
   };
+  let queryClean = false;
   if (query !== void 0) {
     try {
       const records = await query.listSessions();
+      queryClean = true;
       for (const record of records) {
         const header = record.header;
         if (seen.has(header.id)) continue;
         if (header.origin !== "subagent" || header.parentSession === void 0) continue;
         if (parentSessionId !== void 0 && header.parentSession !== parentSessionId) continue;
+        if (record.live) {
+          seen.add(header.id);
+          const live = sessions?.get(header.id);
+          if (live !== void 0) {
+            try {
+              const run = foldMirror(live.header, live.snapshotEvents());
+              if (run !== void 0) runs.push(run);
+            } catch (error) {
+              logger?.warn(
+                `subagent-antigravity-acp: mirror read failed for ${String(header.id)}: ${error instanceof Error ? error.message : String(error)}`
+              );
+            }
+          }
+          continue;
+        }
+        const cached = cacheGet(header.id);
+        if (cached !== void 0) {
+          runs.push(cached);
+          seen.add(header.id);
+          continue;
+        }
         try {
-          const events = record.live ? void 0 : (await query.readSession(header.id)).events;
+          const events = (await query.readSession(header.id)).events;
           if (events === void 0) continue;
           const run = foldMirror(header, events);
           if (run !== void 0) {
             runs.push(run);
+            cacheColdRun(sessions, run);
           }
           seen.add(header.id);
         } catch (error) {
+          queryClean = false;
           let fellBack = false;
           const snapshots = await loadFallbackSnapshots();
           if (snapshots !== void 0) {
@@ -2207,6 +2269,7 @@ async function listMirrorRuns(sessions, query, persistence, logger, parentSessio
                   const run = foldMirror(header, events);
                   if (run !== void 0) {
                     runs.push(run);
+                    cacheColdRun(sessions, run);
                     fellBack = true;
                   }
                 }
@@ -2223,12 +2286,13 @@ async function listMirrorRuns(sessions, query, persistence, logger, parentSessio
         }
       }
     } catch (error) {
+      queryClean = false;
       logger?.warn(
         `subagent-antigravity-acp: sessionQuery cold scan failed: ${error instanceof Error ? error.message : String(error)}`
       );
     }
   }
-  if (persistence !== void 0) {
+  if (persistence !== void 0 && !queryClean) {
     try {
       const snapshots = await loadFallbackSnapshots() ?? await persistence.list();
       for (const snap of snapshots) {
@@ -2236,12 +2300,19 @@ async function listMirrorRuns(sessions, query, persistence, logger, parentSessio
         if (seen.has(header.id)) continue;
         if (header.origin !== "subagent" || header.parentSession === void 0) continue;
         if (parentSessionId !== void 0 && header.parentSession !== parentSessionId) continue;
+        const cached = cacheGet(header.id);
+        if (cached !== void 0) {
+          runs.push(cached);
+          seen.add(header.id);
+          continue;
+        }
         try {
           const events = await readColdEvents(snap.location, String(header.id), logger);
           if (events === void 0) continue;
           const run = foldMirror(header, events);
           if (run !== void 0) {
             runs.push(run);
+            cacheColdRun(sessions, run);
           }
           seen.add(header.id);
         } catch (error) {
@@ -2271,10 +2342,14 @@ async function readMirrorRun(sessions, query, persistence, sessionId, logger) {
       return void 0;
     }
   }
+  const cached = cacheGet(sessionId);
+  if (cached !== void 0) return cached;
   if (query !== void 0) {
     try {
       const snapshot = await query.readSession(sessionId);
-      return foldMirror(snapshot.session, snapshot.events);
+      const run = foldMirror(snapshot.session, snapshot.events);
+      if (run !== void 0) cacheColdRun(sessions, run);
+      return run;
     } catch (error) {
       logger?.warn(
         `subagent-antigravity-acp: sessionQuery mirror lookup failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`
@@ -2288,7 +2363,9 @@ async function readMirrorRun(sessions, query, persistence, sessionId, logger) {
       if (snap !== void 0) {
         const events = await readColdEvents(snap.location, sessionId, logger);
         if (events !== void 0) {
-          return foldMirror(snap.header, events);
+          const run = foldMirror(snap.header, events);
+          if (run !== void 0) cacheColdRun(sessions, run);
+          return run;
         }
       }
     } catch (error) {
@@ -2399,6 +2476,79 @@ function truncate(text, max = 400) {
   return text.length <= max ? text : `${text.slice(0, max)}\u2026`;
 }
 
+// host/mirror-events.ts
+var MirrorChangeBus = class {
+  subscribers = /* @__PURE__ */ new Map();
+  nextId = 0;
+  /**
+   * Register a wake listener for one parent session.
+   * @param parentSessionId - only changes under this parent wake the listener.
+   * @param listener - synchronous wake-up; must not carry run data.
+   * @returns disposer removing this subscription (idempotent).
+   */
+  subscribe(parentSessionId, listener) {
+    const id = this.nextId++;
+    this.subscribers.set(id, { parentSessionId, listener });
+    return () => {
+      this.subscribers.delete(id);
+    };
+  }
+  /**
+   * Wake every subscriber of one parent session. A listener failure is
+   * contained (logged nowhere by design — the mirror path stays best-effort);
+   * remaining subscribers still receive their wake.
+   * @param parentSessionId - the parent whose mirror runs changed.
+   */
+  notify(parentSessionId) {
+    for (const subscriber of [...this.subscribers.values()]) {
+      if (subscriber.parentSessionId !== parentSessionId) continue;
+      try {
+        subscriber.listener();
+      } catch {
+      }
+    }
+  }
+  /** Number of live subscriptions (diagnostics and tests). */
+  get size() {
+    return this.subscribers.size;
+  }
+};
+async function* mirrorChangeStream(bus, parentSessionId, signal) {
+  if (signal.aborted) return;
+  const state = { wakes: 0, wake: void 0 };
+  const fireWake = () => {
+    const wake = state.wake;
+    state.wake = void 0;
+    wake?.();
+  };
+  const unsubscribe = bus.subscribe(parentSessionId, () => {
+    state.wakes += 1;
+    fireWake();
+  });
+  const onAbort = () => {
+    fireWake();
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    yield { type: "ready" };
+    while (!signal.aborted) {
+      if (state.wakes === 0) {
+        await new Promise((resolve) => {
+          state.wake = resolve;
+          if (signal.aborted) resolve();
+        });
+        state.wake = void 0;
+      }
+      if (signal.aborted) break;
+      state.wakes = 0;
+      yield { type: "changed", parentSessionId };
+    }
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    unsubscribe();
+  }
+}
+
 // host/types.ts
 var EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
 var AGY_MODES = ["accept-edits", "auto", "plan"];
@@ -2450,7 +2600,7 @@ var DelegatingProvider = class {
     return this.headless.start(request);
   }
 };
-var _delete_dec, _update_dec, _create_dec, _setQuotaConfig_dec, _mirrorSteps_dec, _mirrorsForSession_dec, _mirrors_dec, _setTransport_dec, _setPermissionPreset_dec, _permissionPreset_dec, _transport_dec, _quota_dec, _models_dec, _list_dec, _a, _init, _b;
+var _delete_dec, _update_dec, _create_dec, _setQuotaConfig_dec, _mirrorEvents_dec, _mirrorSteps_dec, _mirrorsForSession_dec, _mirrors_dec, _setTransport_dec, _setPermissionPreset_dec, _permissionPreset_dec, _transport_dec, _quota_dec, _models_dec, _list_dec, _a, _init, _b;
 var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
   constructor(ctx, config) {
     super(ctx, "antigravityUseCases");
@@ -2458,6 +2608,17 @@ var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
     __publicField(this, "ready");
     __publicField(this, "catalog");
     __publicField(this, "quotaGate");
+    /** Live mirror-change hub behind the `mirrorEvents` Remote stream: the ACP
+     *  mirror wakes it on every run change; each open side card subscribes
+     *  through its own stream generation. */
+    __publicField(this, "mirrorChanges", new MirrorChangeBus());
+    /** Aborted when this service's fiber is disposed (plugin reload/unload).
+     *  Open `mirrorEvents` streams join it, so they unwind and their clients
+     *  reconnect to the replacement service instead of blacking out on a bus
+     *  nobody will ever notify again. (The gateway joins carrier/peer signals
+     *  into a stream's cancellation but does not end streams on service-fiber
+     *  disposal on its own.) */
+    __publicField(this, "lifetime", new AbortController());
     __publicField(this, "providerConfig");
     __publicField(this, "transportMode");
     __publicField(this, "readPermissionPreset");
@@ -2546,6 +2707,9 @@ var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
           graceMs: config.graceMs,
           permissionMode: () => config.permissionMode.get()
         };
+        const mirrorChangeNotifier = (parentSessionId) => {
+          this.mirrorChanges.notify(parentSessionId);
+        };
         const headlessProvider = new AntigravityProvider(
           { subprocess: ctx.subprocess, useCases, quotaGate: this.quotaGate },
           this.providerConfig,
@@ -2558,10 +2722,16 @@ var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
             quotaGate: this.quotaGate,
             approval: () => ctx.get("approval"),
             // I6: Pass live getters so a late-loading or restarting
-            // sessions/sessionPersistence service is picked up on the next
-            // delegation instead of being snapshotted once at startup.
+            // sessions/sessionData service is picked up on the next delegation
+            // instead of being snapshotted once at startup. The effect seam
+            // lets the mirror register its enter/announce publication as a
+            // fiber-owned effect (DSH 0.3 session construction).
             sessions: () => ctx.get("sessions"),
-            sessionPersistence: () => ctx.get("sessionPersistence"),
+            sessionData: () => ctx.get("sessionData"),
+            effect: (execute, label) => {
+              void ctx.effect(execute, label);
+            },
+            onChange: mirrorChangeNotifier,
             logger: ctx.logger("subagent-antigravity-acp"),
             spawnAcpProcess: (opts) => {
               const child = spawn(opts.executable, opts.args, {
@@ -2610,6 +2780,9 @@ var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
         }
       }
     }, "antigravity-use-cases: domain close");
+    ctx.effect(() => () => {
+      this.lifetime.abort(new Error("antigravity-use-cases: service fiber disposed"));
+    }, "antigravity-use-cases: mirror stream lifetime");
   }
   /**
    * Open the use-case domain, reusing an already-open one when the facility
@@ -2626,7 +2799,7 @@ var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
     this.openedDomain = true;
     return ctx.storageDomain.open(useCaseDomain);
   }
-  async [(_a = Service.init, _list_dec = [Remote("list")], _models_dec = [Remote("models")], _quota_dec = [Remote("quota")], _transport_dec = [Remote("transport")], _permissionPreset_dec = [Remote("permissionPreset")], _setPermissionPreset_dec = [Remote("setPermissionPreset")], _setTransport_dec = [Remote("setTransport")], _mirrors_dec = [Remote("mirrors")], _mirrorsForSession_dec = [Remote("mirrorsForSession")], _mirrorSteps_dec = [Remote("mirrorSteps")], _setQuotaConfig_dec = [Remote("setQuotaConfig")], _create_dec = [Remote("create")], _update_dec = [Remote("update")], _delete_dec = [Remote("delete")], _a)]() {
+  async [(_a = Service.init, _list_dec = [Remote("list")], _models_dec = [Remote("models")], _quota_dec = [Remote("quota")], _transport_dec = [Remote("transport")], _permissionPreset_dec = [Remote("permissionPreset")], _setPermissionPreset_dec = [Remote("setPermissionPreset")], _setTransport_dec = [Remote("setTransport")], _mirrors_dec = [Remote("mirrors")], _mirrorsForSession_dec = [Remote("mirrorsForSession")], _mirrorSteps_dec = [Remote("mirrorSteps")], _mirrorEvents_dec = [Remote({ mode: "stream" })], _setQuotaConfig_dec = [Remote("setQuotaConfig")], _create_dec = [Remote("create")], _update_dec = [Remote("update")], _delete_dec = [Remote("delete")], _a)]() {
     await this.ready;
   }
   async list() {
@@ -2687,6 +2860,9 @@ var AntigravityUseCasesService = class extends (_b = TypertRemoteService) {
     const run = await readMirrorRun(this.ctx.get("sessions"), this.ctx.get("sessionQuery"), this.ctx.get("sessionPersistence"), sessionId, this.ctx.logger?.("subagent-antigravity-acp"));
     if (run === void 0) throw notFound(sessionId);
     return run.steps;
+  }
+  async *mirrorEvents(parentSessionId, signal) {
+    yield* mirrorChangeStream(this.mirrorChanges, parentSessionId, AbortSignal.any([signal, this.lifetime.signal]));
   }
   async setQuotaConfig(input) {
     const settings = this.ctx.get("settings");
@@ -2785,6 +2961,7 @@ __decorateElement(_init, 1, "setTransport", _setTransport_dec, AntigravityUseCas
 __decorateElement(_init, 1, "mirrors", _mirrors_dec, AntigravityUseCasesService);
 __decorateElement(_init, 1, "mirrorsForSession", _mirrorsForSession_dec, AntigravityUseCasesService);
 __decorateElement(_init, 1, "mirrorSteps", _mirrorSteps_dec, AntigravityUseCasesService);
+__decorateElement(_init, 1, "mirrorEvents", _mirrorEvents_dec, AntigravityUseCasesService);
 __decorateElement(_init, 1, "setQuotaConfig", _setQuotaConfig_dec, AntigravityUseCasesService);
 __decorateElement(_init, 1, "create", _create_dec, AntigravityUseCasesService);
 __decorateElement(_init, 1, "update", _update_dec, AntigravityUseCasesService);

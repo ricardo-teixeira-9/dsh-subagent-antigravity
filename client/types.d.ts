@@ -7,8 +7,9 @@
  * runtime, so the plugin never installs or bundles react-dom itself.
  *
  * This ambient declaration lets `import { createPortal } from 'react-dom'`
- * typecheck against the host's React 18 API surface without adding a
- * dependency. `@types/react` (a devDependency) provides the JSX types.
+ * typecheck against the host's React 19 API surface (the DSH 0.3 web client
+ * runs on React 19) without adding a dependency. `@types/react` (a
+ * devDependency, `~19.3`) provides the JSX types.
  */
 declare module 'react-dom' {
   import type { ReactNode } from 'react'

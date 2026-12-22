@@ -18,6 +18,7 @@ import { RemoteError, Remote, TypertRemoteService } from '@deepseek-ai/dsh-typer
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import type { SessionStore } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import type { SessionDataService } from '@deepseek-ai/dsh-session-data'
 import type { SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
 import { AntigravityProvider, type ProviderConfig, type ProviderDeps } from './provider.ts'
 import { AcpAntigravityProvider, type AcpProviderConfig, type AcpProviderDeps } from './acp-provider.ts'
@@ -26,6 +27,7 @@ import { ModelCatalog } from './models.ts'
 import { QuotaGate, type QuotaGateConfig, type QuotaStatus } from './quota.ts'
 import { useCaseDomain } from './domain.ts'
 import { listMirrorRuns, readMirrorRun, type MirrorRun, type MirrorStep } from './mirror-reader.ts'
+import { MirrorChangeBus, mirrorChangeStream, type MirrorEventsItem } from './mirror-events.ts'
 import { EFFORT_LEVELS, AGY_MODES, type AgyModelFamily, type UseCase, type UseCaseInput, type UseCaseUpdate } from './types.ts'
 import { PERMISSION_PRESETS, type PermissionPreset } from './presets.ts'
 import type { SubagentProvider, SubagentRun, ResolvedSubagentStartRequest } from '@deepseek-ai/dsh-subagent'
@@ -72,6 +74,11 @@ declare module '@deepseek-ai/cordis' {
     /** The durable session persistence service (dsh-session-persistence), used to persist mirror sessions.
      *  Optional: consumed via ctx.get() with graceful degradation. */
     sessionPersistence: SessionPersistence
+    /** The durable session data service (dsh-session-data), used to construct
+     *  mirror sessions through the DSH 0.3 data layer (create + prepare +
+     *  enter/announce); the mounted persistence backend stores the events.
+     *  Optional at runtime: accessed via ctx.get() with graceful degradation. */
+    sessionData: SessionDataService
     /** The Antigravity use-case catalog service. */
     antigravityUseCases: AntigravityUseCasesService
   }
@@ -228,6 +235,17 @@ export class AntigravityUseCasesService extends TypertRemoteService {
   private readonly ready: Promise<Domain<typeof useCaseDomain>>
   private readonly catalog: ModelCatalog
   private readonly quotaGate: QuotaGate
+  /** Live mirror-change hub behind the `mirrorEvents` Remote stream: the ACP
+   *  mirror wakes it on every run change; each open side card subscribes
+   *  through its own stream generation. */
+  private readonly mirrorChanges = new MirrorChangeBus()
+  /** Aborted when this service's fiber is disposed (plugin reload/unload).
+   *  Open `mirrorEvents` streams join it, so they unwind and their clients
+   *  reconnect to the replacement service instead of blacking out on a bus
+   *  nobody will ever notify again. (The gateway joins carrier/peer signals
+   *  into a stream's cancellation but does not end streams on service-fiber
+   *  disposal on its own.) */
+  private readonly lifetime = new AbortController()
   private readonly providerConfig: ProviderConfig
   private readonly transportMode: () => string
   private readonly readPermissionPreset: () => string
@@ -329,6 +347,12 @@ export class AntigravityUseCasesService extends TypertRemoteService {
           graceMs: config.graceMs,
           permissionMode: () => config.permissionMode.get() as unknown as ReturnType<NonNullable<AcpProviderConfig['permissionMode']>>,
         }
+        // Live-change seam for the mirrorEvents stream: every observable
+        // mirror change wakes the bus, and each open side-card stream
+        // refetches its folded run list (coalesced client-side).
+        const mirrorChangeNotifier = (parentSessionId: string): void => {
+          this.mirrorChanges.notify(parentSessionId)
+        }
         const headlessProvider = new AntigravityProvider(
           { subprocess: ctx.subprocess, useCases, quotaGate: this.quotaGate },
           this.providerConfig,
@@ -341,10 +365,14 @@ export class AntigravityUseCasesService extends TypertRemoteService {
             quotaGate: this.quotaGate,
             approval: () => ctx.get('approval') as NonNullable<AcpProviderDeps['approval']> extends () => infer T ? T : never,
             // I6: Pass live getters so a late-loading or restarting
-            // sessions/sessionPersistence service is picked up on the next
-            // delegation instead of being snapshotted once at startup.
+            // sessions/sessionData service is picked up on the next delegation
+            // instead of being snapshotted once at startup. The effect seam
+            // lets the mirror register its enter/announce publication as a
+            // fiber-owned effect (DSH 0.3 session construction).
             sessions: () => ctx.get('sessions') as SessionStore | undefined,
-            sessionPersistence: () => ctx.get('sessionPersistence') as SessionPersistence | undefined,
+            sessionData: () => ctx.get('sessionData') as SessionDataService | undefined,
+            effect: (execute, label) => { void ctx.effect(execute, label) },
+            onChange: mirrorChangeNotifier,
             logger: ctx.logger('subagent-antigravity-acp'),
             spawnAcpProcess: (opts) => {
               const child = spawn(opts.executable, opts.args, {
@@ -388,6 +416,12 @@ export class AntigravityUseCasesService extends TypertRemoteService {
         try { await (await this.ready).close() } catch { /* already closed */ }
       }
     }, 'antigravity-use-cases: domain close')
+    // Fiber teardown ends every open mirrorEvents stream (see `lifetime`):
+    // the joined signal aborts, the generator unwinds, and each client's
+    // watchMirrors ladder reconnects to the replacement service.
+    ctx.effect(() => () => {
+      this.lifetime.abort(new Error('antigravity-use-cases: service fiber disposed'))
+    }, 'antigravity-use-cases: mirror stream lifetime')
   }
 
   /**
@@ -501,6 +535,37 @@ export class AntigravityUseCasesService extends TypertRemoteService {
     const run = await readMirrorRun(this.ctx.get('sessions') as SessionStore | undefined, this.ctx.get('sessionQuery') as SessionQueryEngine | undefined, this.ctx.get('sessionPersistence') as SessionPersistence | undefined, sessionId, this.ctx.logger?.('subagent-antigravity-acp'))
     if (run === undefined) throw notFound(sessionId)
     return run.steps
+  }
+
+  /**
+   * Live mirror-change stream for one parent session — the side-card
+   * delegations section's push channel (replaces the old 5s poll).
+   *
+   * A Typert Remote **stream** method (`mode: 'stream'`): the gateway
+   * delivers every yielded item over the `/api/remote.mux` WebSocket mux as
+   * it is produced — the same carrier DSH's own live session views ride
+   * (the session controller's `observeEvent`/`follow` are stream methods on
+   * this gateway). Items are wake-ups, not payloads: `ready` once per
+   * generation (the client refetches to close the mount→subscribe race),
+   * then one `changed` per coalesced batch of mirror changes under
+   * `parentSessionId`. The client re-reads the folded list through the
+   * existing `mirrorsForSession` RPC, so the fold logic stays on the host
+   * and shared with the cold-read paths.
+   *
+   * The trailing `signal` is the carrier cancellation (client dispose, socket
+   * loss, peer end): the gateway aborts it and unwinds this generator's
+   * `finally`, removing the bus subscription.
+   *
+   * @param parentSessionId - the delegating session whose mirror runs to watch.
+   * @param signal - carrier cancellation injected by the gateway.
+   * @returns the ready-then-changed notification sequence.
+   */
+  @Remote({ mode: 'stream' })
+  async *mirrorEvents(parentSessionId: string, signal: AbortSignal): AsyncGenerator<MirrorEventsItem> {
+    // Join the carrier signal with the service lifetime: the stream ends on
+    // client cancel/socket loss/peer end AND on plugin reload/unload, so a
+    // disposed service can never leave a client's stream open-but-dead.
+    yield* mirrorChangeStream(this.mirrorChanges, parentSessionId, AbortSignal.any([signal, this.lifetime.signal]))
   }
 
   /**

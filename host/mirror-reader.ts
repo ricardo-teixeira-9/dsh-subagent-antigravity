@@ -56,6 +56,89 @@ export interface MirrorRun {
 }
 
 /**
+ * Hard cap on memoized cold runs. Answer steps are untruncated (up to
+ * MAX_MIRROR_CHARS of text per run) and `@Remote('mirrors')` folds every
+ * historical cold run across ALL sessions — an unbounded Map would grow the
+ * heap monotonically with delegation history. Map iteration order is
+ * insertion order, so the first key is the least-recently-used.
+ */
+const MAX_COLD_CACHE_ENTRIES = 256
+
+/**
+ * Cache of folded COLD mirror runs, keyed by session id (LRU, capped at
+ * {@link MAX_COLD_CACHE_ENTRIES}).
+ *
+ * A cold run (one not in the live session store) is immutable: its
+ * persistence handle closed at run end and nothing appends to a session that
+ * is not live, so re-reading and decompressing the same artifact always
+ * produces the same fold. The side-card wake-up refetches call
+ * `listMirrorRuns` several times per second during a live delegation; without
+ * this cache every refetch re-read and re-decompressed every historical run
+ * of the parent session from disk.
+ *
+ * Only successful folds pass the {@link cacheColdRun} guard and are cached;
+ * the guard re-checks AFTER every artifact read that the run is still cold
+ * (not live in the store) and terminal (not 'running'), which closes every
+ * poisoning path: a run that opens mid-read, a query-engine read that
+ * preferred a live session without flagging it, and the plugin-reload
+ * teardown window where `detach()` runs before the write handle's `close()`
+ * drains the remaining events (the fold of that window is an incomplete
+ * 'running' log, and this module-level Map outlives plugin reloads).
+ * LIVE runs are never cached and never read from the cache — they are always
+ * re-folded fresh from the in-memory session.
+ */
+const coldMirrorRunCache = new Map<string, MirrorRun>()
+
+/** LRU read: a hit refreshes recency (delete + re-insert moves the key to
+ *  the most-recently-used end, so eviction claims the truly oldest runs). */
+function cacheGet(sessionId: string): MirrorRun | undefined {
+  const run = coldMirrorRunCache.get(sessionId)
+  if (run === undefined) return undefined
+  coldMirrorRunCache.delete(sessionId)
+  coldMirrorRunCache.set(sessionId, run)
+  return run
+}
+
+/** LRU write: evict the least-recently-used key when at cap, then insert as
+ *  most-recently-used (delete first so re-inserting an existing key also
+ *  refreshes its recency). */
+function cacheSet(sessionId: string, run: MirrorRun): void {
+  coldMirrorRunCache.delete(sessionId)
+  if (coldMirrorRunCache.size >= MAX_COLD_CACHE_ENTRIES) {
+    const oldest = coldMirrorRunCache.keys().next()
+    if (oldest.done !== true) coldMirrorRunCache.delete(oldest.value)
+  }
+  coldMirrorRunCache.set(sessionId, run)
+}
+
+/**
+ * Cache a cold fold ONLY when memoizing it is safe — every call site runs
+ * this AFTER its artifact read (the awaits in between are exactly where a
+ * run can open, a live session can be preferred by the query engine, or a
+ * teardown drain can be mid-flight):
+ * - no live store composed: liveness cannot be re-checked, so cache nothing
+ *   (the run stays re-read until the store is composed);
+ * - the run is LIVE in the store right now: its log is still growing (or a
+ *   query-engine read silently preferred it) — never cache;
+ * - the fold is 'running': either the run is in progress, or this is the
+ *   detach-before-drain teardown window where the artifact still lacks its
+ *   `turn/end` events — a cached fold would freeze the incomplete view
+ *   forever, while the uncached fold is re-read once the drain completes.
+ */
+function cacheColdRun(sessions: SessionStore | undefined, run: MirrorRun): void {
+  if (sessions === undefined) return
+  if (run.status === 'running') return
+  if (sessions.get(run.sessionId as SessionId) !== undefined) return
+  cacheSet(run.sessionId, run)
+}
+
+/** Drop every cached cold mirror run. Test hygiene only: production processes
+ *  never need to invalidate (cold artifacts are immutable). */
+export function clearMirrorRunCache(): void {
+  coldMirrorRunCache.clear()
+}
+
+/**
  * Zstd magic bytes: 0x28 0xB5 0x2F 0xFD (little-endian frame descriptor).
  * The session persistence layer writes `.jsonl.zstd` artifacts with this
  * signature; plaintext `.jsonl` artifacts have no such prefix.
@@ -67,23 +150,40 @@ const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
  *
  * The session persistence layer writes one zstd frame per `append()` call
  * (each frame is self-contained), then concatenates them into a single
- * `.jsonl.zstd` artifact. Node's one-shot `zstdDecompress` only decodes the
- * FIRST frame, silently hiding every subsequent event. This scanner finds
- * each frame's magic bytes, decompresses `[magic_k, end-of-buffer)` for each
- * candidate, and concatenates the plaintext lines.
+ * `.jsonl.zstd` artifact. This scanner recovers each frame's plaintext and
+ * concatenates it.
  *
  * Strategy: collect every offset where the 4-byte zstd magic appears, then
- * decompress `raw.subarray(offsets[k])` — i.e. from frame k's magic to the
- * end of the buffer. Node's `zstdDecompressSync` stops at the end of the
- * first valid frame and IGNORES trailing bytes, so the output is exactly
- * frame k's plaintext. This is robust against false-positive magic bytes
- * inside compressed payload: slicing `[magic_k, magic_{k+1})` would
- * truncate frame k when the next magic is not a real frame boundary (it
- * occurs inside frame k's compressed data), and a truncated frame either
- * yields partial plaintext or throws (silently dropping the frame).
- * Decompressing to end-of-buffer never truncates a real frame.
+ * for each candidate start, walk the LATER magic offsets as candidate frame
+ * ends and keep the first slice that decodes. The first success is the
+ * frame's true end: in a pure frame-concatenation artifact a real frame ends
+ * exactly at the next real frame's magic, and garbage between frames only
+ * contributes extra (failed) candidates. False-positive magics inside a
+ * compressed payload also only contribute failed attempts — slicing
+ * `[magic_k, magic_{k+1})` alone would truncate the frame at such a magic,
+ * while decompressing `[magic_k, end-of-buffer)` alone fails under Node 24's
+ * strict decoder (see below). The walk is capped to keep pathological or
+ * corrupt input bounded.
+ *
+ * Node-version note (measured on v22.23.3 and v24.24.0): Node 22's
+ * `zstdDecompressSync` ignored trailing bytes past the first frame and
+ * returned partial output — without throwing — for truncated frames. Node 24
+ * (the line DSH 0.3 requires) is shape-dependent: trailing bytes after a
+ * complete frame are decoded as part of the stream when they start with a
+ * full magic (a pure frame concatenation decodes entirely), silently ignored
+ * when they are non-magic junk, and rejected with `Z_BUF_ERROR` /
+ * `ZSTD_error_corruption_detected` when they start with a full magic but are
+ * incomplete or corrupt; a truncated frame always throws. The old
+ * "decompress to end-of-buffer" scanner therefore DUPLICATED frames on pure
+ * concatenations (offset k decoded frames k..N — a suffix of the stream —
+ * and every offset pushed its own suffix) and lost every frame but the last
+ * on magic-garbage containers. The candidate walk below is correct under
+ * Node 24's decoder shapes; Node 22 is out of support per `engines.node`
+ * (its lenient partial-output-on-truncation could break the walk on an
+ * internal false positive). The plugin declares
+ * `engines.node ^24.22.3 || >=26.13.1`, matching DSH.
  */
-function decodeZstdContainer(raw: Buffer): string {
+function decodeZstdContainer(raw: Buffer, logger?: Logger): string {
   const offsets: number[] = []
   for (let i = 0; i + 4 <= raw.length; i++) {
     if (raw[i] === 0x28 && raw[i + 1] === 0xb5 && raw[i + 2] === 0x2f && raw[i + 3] === 0xfd) {
@@ -98,17 +198,35 @@ function decodeZstdContainer(raw: Buffer): string {
       return raw.toString('utf8')
     }
   }
+  // Cap the candidate-end walk per frame: a real frame's end is the very
+  // next candidate (plus at most a few false-positive magics inside its
+  // compressed payload); the cap only bounds corrupt/adversarial input.
+  const MAX_END_WALK = 64
   const chunks: string[] = []
   for (let k = 0; k < offsets.length; k++) {
     const start = offsets[k]
-    try {
-      // Decompress from this frame's magic to end-of-buffer. zstdDecompressSync
-      // stops at the first frame boundary and ignores trailing bytes, so the
-      // result is exactly frame k's plaintext — even when a later offset is a
-      // false positive inside frame k's compressed payload.
-      chunks.push(zstdDecompressSync(raw.subarray(start)).toString('utf8'))
-    } catch {
-      // Corrupt or false-positive frame: skip it, keep going.
+    let decoded = false
+    for (let e = k + 1; e <= Math.min(k + MAX_END_WALK, offsets.length); e++) {
+      const end = e < offsets.length ? offsets[e] : raw.length
+      if (end <= start) continue
+      try {
+        chunks.push(zstdDecompressSync(raw.subarray(start, end)).toString('utf8'))
+        decoded = true
+        break
+      } catch {
+        // Not the frame's true end (partial frame, garbage, or corrupt data):
+        // try the next candidate end.
+      }
+    }
+    if (!decoded) {
+      // A magic-started region no candidate end decoded: negligible (>=64
+      // internal false-positive magics inside one frame) or corrupt data —
+      // make the otherwise-silent loss diagnosable. An internal false
+      // positive lands here too (it is not a frame); that is rare in
+      // self-written artifacts and diagnostic-only.
+      logger?.warn(
+        `subagent-antigravity-acp: undecodable zstd region at offset ${String(start)} — no decodable frame (false-positive magic or corrupt data); skipped`,
+      )
     }
   }
   return chunks.join('')
@@ -125,13 +243,13 @@ function decodeZstdContainer(raw: Buffer): string {
  * persistence layer reports `kind: 'jsonl'` for both compressed and
  * plaintext artifacts, so the extension alone is not a reliable signal.
  */
-async function readSessionLogText(path: string): Promise<string> {
+async function readSessionLogText(path: string, logger?: Logger): Promise<string> {
   const raw = await readFile(path)
   if (raw.length >= 4 && raw.subarray(0, 4).equals(ZSTD_MAGIC)) {
     // Multi-frame container: the persistence layer writes one zstd frame per
-    // append() call. Node's one-shot zstdDecompress only decodes the first
-    // frame, hiding all subsequent events. Use the frame scanner instead.
-    return decodeZstdContainer(raw)
+    // append() call. Use the frame walk instead of a one-shot decompress,
+    // which cannot recover the frames under Node 24's decoder shapes.
+    return decodeZstdContainer(raw, logger)
   }
   if (path.endsWith('.zstd')) {
     // Extension says zstd but magic bytes do not match: treat as plaintext
@@ -174,7 +292,7 @@ async function readColdEvents(
 ): Promise<readonly SessionEvent[] | undefined> {
   if (location !== undefined && location.kind === 'jsonl' && location.path !== undefined) {
     try {
-      const text = await readSessionLogText(location.path)
+      const text = await readSessionLogText(location.path, logger)
       return parseEventLines(text)
     } catch (error) {
       logger?.warn(
@@ -205,6 +323,12 @@ async function readColdEvents(
  * @param parentSessionId - when set, only mirrors delegated from this parent
  *   session are returned; the header check happens before any disk read, so
  *   unrelated subagent logs are never decompressed.
+ *
+ * Cold runs are memoized in {@link coldMirrorRunCache} (immutable artifacts),
+ * and the raw persistence scan is skipped when the session-query corpus
+ * listed and processed every record without a rejection — the corpus is built
+ * from the same persistence artifacts, so a clean corpus pass covers exactly
+ * what the raw scan would have found.
  */
 export async function listMirrorRuns(
   sessions: SessionStore | undefined,
@@ -258,31 +382,71 @@ export async function listMirrorRuns(
   // 2. Cold/persisted sessions via the sessionQuery corpus (preferred path).
   //    The corpus is live-preferred and format-validated; listSessions gives
   //    cloned headers, readSession replays the full log for non-live ids.
+  //    `queryClean` tracks whether this pass listed AND processed every record
+  //    without a rejection; only then may Pass 3 be skipped.
+  let queryClean = false
   if (query !== undefined) {
     try {
       const records = await query.listSessions()
+      queryClean = true
       for (const record of records) {
         const header = record.header
         if (seen.has(header.id)) continue
         if (header.origin !== 'subagent' || header.parentSession === undefined) continue
         if (parentSessionId !== undefined && header.parentSession !== parentSessionId) continue
+        if (record.live) {
+          // A corpus-live record that Pass 1's store snapshot missed (the
+          // session entered between the two passes — Pass 1 ran `sessions.list()`
+          // before `listSessions()`). Mark it seen so a later Pass 3 can never
+          // read its in-progress artifact from disk and cache it, and — when
+          // it is in the store now — fold it fresh from the live session.
+          // Never from, and never into, the cold cache: a live run's log is
+          // still growing.
+          seen.add(header.id)
+          const live = sessions?.get(header.id as SessionId)
+          if (live !== undefined) {
+            try {
+              const run = foldMirror(live.header as SessionHeader, live.snapshotEvents())
+              if (run !== undefined) runs.push(run)
+            } catch (error) {
+              logger?.warn(
+                `subagent-antigravity-acp: mirror read failed for ${String(header.id)}: ${error instanceof Error ? error.message : String(error)}`,
+              )
+            }
+          }
+          continue
+        }
+        // Cold runs are immutable: reuse an earlier fold instead of re-reading
+        // and re-decompressing the artifact. The header filters above already
+        // ran (headers come free from the corpus listing), and the cache is
+        // keyed by the same id a fold would produce.
+        const cached = cacheGet(header.id)
+        if (cached !== undefined) {
+          runs.push(cached)
+          seen.add(header.id)
+          continue
+        }
         try {
-          // Live records are already covered by the in-memory pass above; only
-          // cold ids need a corpus read.
-          const events = record.live
-            ? undefined
-            : (await query.readSession(header.id)).events
+          const events = (await query.readSession(header.id)).events
           if (events === undefined) continue
           const run = foldMirror(header, events)
-          if (run !== undefined) { runs.push(run) }
+          if (run !== undefined) {
+            runs.push(run)
+            // Guarded: re-checks liveness AFTER the await (the engine read may
+            // have preferred a live session, or the run may have opened
+            // mid-read) and refuses 'running' folds.
+            cacheColdRun(sessions, run)
+          }
           // Mark as seen regardless of fold result: Pass 3 must not
           // re-decompress this session.
           seen.add(header.id)
         } catch (error) {
           // The query engine rejects this session (e.g. format validation
-          // failure on an artifact written by an older plugin version). Fall
-          // back to the raw persistence reader, which is lenient and uses the
-          // multi-frame zstd decoder.
+          // failure on an artifact written by an older plugin version). The
+          // corpus pass is no longer clean (Pass 3 must still run for the
+          // sessions this engine could not process), and the raw persistence
+          // reader — lenient, multi-frame zstd decoder — handles it below.
+          queryClean = false
           let fellBack = false
           const snapshots = await loadFallbackSnapshots()
           if (snapshots !== undefined) {
@@ -292,7 +456,13 @@ export async function listMirrorRuns(
                 const events = await readColdEvents(snap.location as { kind: string; path?: string } | undefined, String(header.id), logger)
                 if (events !== undefined) {
                   const run = foldMirror(header, events)
-                  if (run !== undefined) { runs.push(run); fellBack = true }
+                  if (run !== undefined) {
+                    runs.push(run)
+                    // Guarded: the run may have opened mid-read, or this is
+                    // the detach-before-drain teardown window.
+                    cacheColdRun(sessions, run)
+                    fellBack = true
+                  }
                 }
                 // Mark as seen: the fallback already inspected this session.
                 seen.add(header.id)
@@ -307,16 +477,21 @@ export async function listMirrorRuns(
         }
       }
     } catch (error) {
+      // listSessions() itself failed: the corpus pass covered nothing.
+      queryClean = false
       logger?.warn(
         `subagent-antigravity-acp: sessionQuery cold scan failed: ${error instanceof Error ? error.message : String(error)}`,
       )
     }
   }
 
-  // 3. Raw persistence fallback (when the query engine is absent OR rejected
-  //    sessions that the raw reader can still decode leniently). Reuses the
-  //    snapshot list loaded in Pass 2 when available.
-  if (persistence !== undefined) {
+  // 3. Raw persistence fallback. Runs when the query engine is absent OR the
+  //    corpus pass did not complete cleanly (listSessions failed, or at least
+  //    one record was rejected). A clean corpus pass already inspected every
+  //    cold session — the corpus is built from the same persistence artifacts
+  //    — so rescanning raw persistence on every wake-up refetch was pure
+  //    waste. Reuses the snapshot list loaded in Pass 2 when available.
+  if (persistence !== undefined && !queryClean) {
     try {
       const snapshots = (await loadFallbackSnapshots()) ?? await persistence.list()
       for (const snap of snapshots) {
@@ -324,11 +499,24 @@ export async function listMirrorRuns(
         if (seen.has(header.id)) continue
         if (header.origin !== 'subagent' || header.parentSession === undefined) continue
         if (parentSessionId !== undefined && header.parentSession !== parentSessionId) continue
+        // Immutable cold run: reuse an earlier fold when present.
+        const cached = cacheGet(header.id)
+        if (cached !== undefined) {
+          runs.push(cached)
+          seen.add(header.id)
+          continue
+        }
         try {
           const events = await readColdEvents(snap.location as { kind: string; path?: string } | undefined, String(header.id), logger)
           if (events === undefined) continue
           const run = foldMirror(header, events)
-          if (run !== undefined) { runs.push(run) }
+          if (run !== undefined) {
+            runs.push(run)
+            // Guarded: the session may have entered the live store while this
+            // scan was reading, or this is the detach-before-drain teardown
+            // window (fold incomplete, 'running', uncached).
+            cacheColdRun(sessions, run)
+          }
           // Mark as seen regardless of fold result: Pass 3 must not
           // re-decompress this session.
           seen.add(header.id)
@@ -374,11 +562,21 @@ export async function readMirrorRun(
     }
   }
 
+  // Cold runs are immutable: reuse an earlier fold when present (live reads
+  // above are always fresh and never consult or populate the cache).
+  const cached = cacheGet(sessionId)
+  if (cached !== undefined) return cached
+
   // Try the sessionQuery corpus (preferred cold path).
   if (query !== undefined) {
     try {
       const snapshot = await query.readSession(sessionId as SessionId)
-      return foldMirror(snapshot.session, snapshot.events)
+      const run = foldMirror(snapshot.session, snapshot.events)
+      // Guarded: `query.readSession` prefers a LIVE session without flagging
+      // it, and the run may have opened during the read — the guard re-checks
+      // liveness after the await and refuses to cache either case.
+      if (run !== undefined) cacheColdRun(sessions, run)
+      return run
     } catch (error) {
       logger?.warn(
         `subagent-antigravity-acp: sessionQuery mirror lookup failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
@@ -397,7 +595,11 @@ export async function readMirrorRun(
       if (snap !== undefined) {
         const events = await readColdEvents(snap.location, sessionId, logger)
         if (events !== undefined) {
-          return foldMirror(snap.header as SessionHeader, events)
+          const run = foldMirror(snap.header as SessionHeader, events)
+          // Guarded: the session may have entered the live store mid-read, or
+          // this is the detach-before-drain teardown window.
+          if (run !== undefined) cacheColdRun(sessions, run)
+          return run
         }
       }
     } catch (error) {
